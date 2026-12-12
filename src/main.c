@@ -146,6 +146,32 @@ static void error_box(surface_t *s, int y, const char *title, const char *l1, co
     if (l3) text_center(s, y + 45, l3);
 }
 
+/* Konami code (up up down down left right left right B A) in the main menu
+ * reveals the dedication. Returns true while the code is being completed, so
+ * the final B and A do not also trigger their normal menu actions. */
+static bool show_dedication;
+
+static bool konami_step(joypad_buttons_t p) {
+    enum { K_UP = 1, K_DOWN, K_LEFT, K_RIGHT, K_B, K_A };
+    static const uint8_t seq[10] = {K_UP, K_UP, K_DOWN, K_DOWN, K_LEFT, K_RIGHT, K_LEFT, K_RIGHT, K_B, K_A};
+    static int pos;
+    /* d-pad or analog stick (the stick also works as d-pad in games) */
+    int sx = joypad_get_axis_pressed(JOYPAD_PORT_1, JOYPAD_AXIS_STICK_X);
+    int sy = joypad_get_axis_pressed(JOYPAD_PORT_1, JOYPAD_AXIS_STICK_Y);
+    int key = p.d_up || sy > 0 ? K_UP : p.d_down || sy < 0 ? K_DOWN :
+              p.d_left || sx < 0 ? K_LEFT : p.d_right || sx > 0 ? K_RIGHT :
+              p.b ? K_B : p.a ? K_A : 0;
+    if (!key) return false;
+    if (key == seq[pos]) {
+        bool swallow = pos >= 8;
+        if (++pos == 10) { show_dedication = true; pos = 0; }
+        return swallow;
+    }
+    /* mismatch: "up" can still start a new code (after up up up keep 2) */
+    pos = key == K_UP ? (pos == 2 ? 2 : 1) : 0;
+    return false;
+}
+
 /* returns true when a game was loaded */
 static bool main_menu(void) {
     video_menu_mode();
@@ -155,6 +181,7 @@ static bool main_menu(void) {
     for (;;) {
         joypad_poll();
         joypad_buttons_t p = joypad_get_buttons_pressed(JOYPAD_PORT_1);
+        if (konami_step(p)) { p.a = 0; p.b = 0; }
         int port = cart_find_tpak();
         /* accessory detection needs a few polls: search ~1 s before reporting */
         bool searching = frames < 60;
@@ -230,7 +257,11 @@ static bool main_menu(void) {
             text_center(s, 200, status_msg);
         }
         graphics_set_color(C(110, 110, 140), 0);
-        text_center(s, 218, "In game: L = menu, hold R = turbo");
+        text_center(s, 212, "In game: L = menu, hold R = turbo");
+        if (show_dedication) {
+            graphics_set_color(C(255, 210, 80), 0);
+            text_center(s, 226, "dedicated to Gunpei Yokoi");
+        }
         graphics_set_color(C(255, 255, 255), 0);
         display_show(s);
 
