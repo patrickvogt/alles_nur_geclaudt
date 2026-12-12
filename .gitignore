@@ -1,0 +1,14 @@
+# build output
+/build/
+*.z64
+*.elf
+*.o
+*.d
+*.exe
+*.ppm
+# downloaded toolchain and libdragon
+/deps/
+# test ROMs (not redistributable with this project)
+*.gb
+*.gbc
+*.sav

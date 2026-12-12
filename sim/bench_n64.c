@@ -1,0 +1,139 @@
+/*
+ * bench_n64.c - freestanding build of the benchmark for the VR4300 simulator.
+ * Compiled with the real libdragon N64 compiler and flags
+ * (-march=vr4300 -mabi=o64 -O2), so the simulated machine code is the same
+ * code the N64 ROM runs.
+ *
+ * modes: 1 cpu  2 full  3 render(worst, DMG)  4 renderbg  5 rendercgb(worst)  6 apu  7 present
+ */
+#include <stddef.h>
+#include <stdint.h>
+
+void *memcpy(void *d, const void *s, size_t n);
+void *memset(void *d, int c, size_t n);
+int memcmp(const void *a, const void *b, size_t n);
+
+#include "../src/gb.c"
+
+struct params {
+    uint32_t magic, mode, frames, romsize, rom_addr, out0, out1, out2;
+    uint32_t pad[8];
+};
+__attribute__((section(".params"), used)) volatile struct params params = { 0x47424E43 };
+
+/* libc subset (word-wise like newlib's optimized versions) */
+void *memcpy(void *d, const void *s, size_t n) {
+    uint8_t *dp = d; const uint8_t *sp = s;
+    if ((((uintptr_t)dp | (uintptr_t)sp) & 7) == 0) {
+        while (n >= 32) {
+            uint64_t a = ((const uint64_t *)sp)[0], b = ((const uint64_t *)sp)[1];
+            uint64_t c = ((const uint64_t *)sp)[2], e = ((const uint64_t *)sp)[3];
+            ((uint64_t *)dp)[0] = a; ((uint64_t *)dp)[1] = b;
+            ((uint64_t *)dp)[2] = c; ((uint64_t *)dp)[3] = e;
+            dp += 32; sp += 32; n -= 32;
+        }
+        while (n >= 8) { *(uint64_t *)dp = *(const uint64_t *)sp; dp += 8; sp += 8; n -= 8; }
+    }
+    while (n--) *dp++ = *sp++;
+    return d;
+}
+void *memset(void *d, int c, size_t n) {
+    uint8_t *p = d;
+    while (n--) *p++ = (uint8_t)c;
+    return d;
+}
+int memcmp(const void *a, const void *b, size_t n) {
+    const uint8_t *x = a, *y = b;
+    for (; n; n--, x++, y++) if (*x != *y) return *x - *y;
+    return 0;
+}
+
+static gb_t g;
+static uint16_t fb[GB_W * GB_H] __attribute__((aligned(16)));
+static uint16_t vifb[GB_W * GB_H] __attribute__((aligned(16)));
+static int16_t ring[4096 * 2];
+static int16_t abuf[1024 * 2];
+static uint8_t sram_buf[0x20000];
+static uint8_t dummy_rom[0x8000];
+static uint32_t rng = 1;
+static uint8_t rnd(void) { rng = rng * 1103515245u + 12345u; return (uint8_t)(rng >> 16); }
+
+static void stress_state(int sprites, int cgb) {
+    dummy_rom[0x147] = 0; dummy_rom[0x143] = cgb ? 0x80 : 0;
+    gb_init(&g, dummy_rom, 0x8000, NULL, 0);
+    gb_set_framebuffer(&g, fb, GB_W);
+    for (int b = 0; b < 2; b++) for (int i = 0; i < 0x2000; i++) g.vram[b][i] = rnd();
+    if (cgb) for (int i = 0; i < 0x800; i++) g.vram[1][0x1800 + i] &= 0x2F;
+    g.io[0x40] = sprites ? 0xE7 : 0x91;
+    g.io[0x42] = 3; g.io[0x43] = 5;
+    g.io[0x4A] = 72; g.io[0x4B] = 7 + 40;
+    for (int i = 0; i < 40; i++) {
+        g.oam[i * 4 + 0] = (uint8_t)(16 + (i / 10) * 36 + (i % 2) * 8);
+        g.oam[i * 4 + 1] = (uint8_t)(8 + (i % 10) * 15);
+        g.oam[i * 4 + 2] = (uint8_t)(i * 2);
+        g.oam[i * 4 + 3] = (uint8_t)(((i & 1) ? 0x20 : 0x00) | (cgb ? (i & 7) : 0));
+    }
+}
+
+void bench_main(void) {
+    int mode = (int)params.mode, frames = (int)params.frames;
+    uint32_t steps = 0, halted = 0, cyc = 0;
+
+    if (mode == 1 || mode == 2) {
+        uint8_t *rom = (uint8_t *)(uintptr_t)params.rom_addr;
+        uint32_t ss = gb_header_ram_size(rom);
+        gb_init(&g, rom, params.romsize, ss ? sram_buf : NULL, ss);
+        gb_set_framebuffer(&g, mode == 2 ? fb : NULL, GB_W);
+        if (mode == 2) gb_set_audio(&g, 32000, ring, 4096);
+        g.skip_render = mode == 1;
+        for (int i = 0; i < frames; i++) {
+            gb_run_frame(&g);
+            gb_audio_read(&g, abuf, 1024);
+        }
+    } else if (mode >= 3 && mode <= 5) {
+        stress_state(mode != 4, mode == 5);
+        for (int i = 0; i < frames; i++) {
+            g.wly = 0;
+            for (int y = 0; y < GB_H; y++) { g.ly = y; render_line(&g); }
+        }
+    } else if (mode == 6) {
+        stress_state(0, 0);
+        gb_set_audio(&g, 32000, ring, 4096);
+        static const uint8_t regs[][2] = {
+            {0x26,0x80},{0x24,0x77},{0x25,0xFF},
+            {0x10,0x00},{0x11,0x80},{0x12,0xF0},{0x13,0x00},{0x14,0x87},
+            {0x16,0x40},{0x17,0xF0},{0x18,0x80},{0x19,0x86},
+            {0x1A,0x80},{0x1C,0x20},{0x1D,0x00},{0x1E,0x85},
+            {0x21,0xF0},{0x22,0x31},{0x23,0x80},
+        };
+        for (unsigned i = 0; i < sizeof regs / 2; i++) apu_write(&g, regs[i][0], regs[i][1]);
+        for (int i = 0; i < 16; i++) g.wave[i] = (uint8_t)(i * 17);
+        for (int i = 0; i < frames; i++) {
+            g.apu_pending += GB_CYCLES_PER_FRAME;
+            apu_sync(&g);
+            gb_audio_read(&g, abuf, 1024);
+        }
+    } else if (mode == 7) {
+        for (int i = 0; i < frames; i++) {
+            uint8_t *dst = (uint8_t *)vifb;
+            for (int y = 0; y < GB_H; y++) memcpy(dst + y * GB_W * 2, &fb[y * GB_W], GB_W * 2);
+            memcpy(ring, abuf, 535 * 4);
+            fb[i % (GB_W * GB_H)] ^= 1;
+        }
+    }
+    params.out0 = steps;
+    params.out1 = cyc ? (uint32_t)((uint64_t)halted * 1000 / cyc) : 0;
+    params.out2 = fb[0] ^ vifb[1];
+}
+
+__asm__(
+    ".section .text.start,\"ax\",@progbits\n"
+    ".globl _start\n"
+    ".set noreorder\n"
+    "_start:\n"
+    "  jal bench_main\n"
+    "  nop\n"
+    "  break\n"
+    "  nop\n"
+    ".set reorder\n"
+    ".previous\n");

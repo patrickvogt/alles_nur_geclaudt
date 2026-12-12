@@ -1,0 +1,1448 @@
+/*
+ * gb.c - Game Boy / Game Boy Color emulation core (CPU, MMU, MBC, PPU,
+ * timer, APU, CGB extensions). Instruction-level timing.
+ */
+#include "gb.h"
+#include <string.h>
+
+#define FZ 0x80
+#define FN 0x40
+#define FH 0x20
+#define FC 0x10
+
+#define IO(r) (g->io[(r) & 0x7F])
+#define IF    (g->io[0x0F])
+
+static void update_map(gb_t *g);
+static void io_write(gb_t *g, uint8_t r, uint8_t v);
+static uint8_t io_read(gb_t *g, uint8_t r);
+static void apu_sync(gb_t *g);
+static void apu_write(gb_t *g, uint8_t r, uint8_t v);
+static void stat_update(gb_t *g);
+static void gb_sync(gb_t *g);
+static void schedule(gb_t *g);
+
+/* ======================================================================
+ * Cartridge header
+ * ==================================================================== */
+uint32_t gb_header_rom_size(const uint8_t *h) {
+    uint8_t c = h[0x148];
+    if (c <= 8) return 0x8000u << c;
+    return 0x8000;
+}
+
+uint32_t gb_header_ram_size(const uint8_t *h) {
+    static const uint32_t s[6] = {0, 0x800, 0x2000, 0x8000, 0x20000, 0x10000};
+    int mbc = gb_header_mbc(h);
+    if (mbc == MBC_2) return 0x200;
+    uint8_t c = h[0x149];
+    return c < 6 ? s[c] : 0;
+}
+
+int gb_header_mbc(const uint8_t *h) {
+    switch (h[0x147]) {
+    case 0x00: case 0x08: case 0x09: return MBC_NONE;
+    case 0x01: case 0x02: case 0x03: return MBC_1;
+    case 0x05: case 0x06: return MBC_2;
+    case 0x0F: case 0x10: case 0x11: case 0x12: case 0x13: return MBC_3;
+    case 0x19: case 0x1A: case 0x1B: case 0x1C: case 0x1D: case 0x1E: return MBC_5;
+    case 0xFF: return MBC_1; /* HuC1 behaves close enough to MBC1 */
+    default: return MBC_5;
+    }
+}
+
+static bool header_battery(uint8_t t) {
+    switch (t) {
+    case 0x03: case 0x06: case 0x09: case 0x0D: case 0x0F: case 0x10:
+    case 0x13: case 0x1B: case 0x1E: case 0x22: case 0xFF: return true;
+    }
+    return false;
+}
+
+/* ======================================================================
+ * Memory
+ * ==================================================================== */
+static inline uint32_t ram_bank_eff(gb_t *g) {
+    switch (g->mbc) {
+    case MBC_1: return g->mbc1_mode ? g->rom_bank_hi : 0;
+    case MBC_3: return g->ram_bank & 3;
+    case MBC_5: return g->ram_bank;
+    default: return 0;
+    }
+}
+
+static uint8_t cart_ram_read(gb_t *g, uint16_t a) {
+    if (!g->ram_enable) return 0xFF;
+    if (g->mbc == MBC_2) return g->sram ? (g->sram[a & 0x1FF] | 0xF0) : 0xFF;
+    if (g->mbc == MBC_3 && g->ram_bank >= 8) {
+        if (g->ram_bank <= 0x0C) return g->rtc_latched[g->ram_bank - 8];
+        return 0xFF;
+    }
+    if (!g->sram_size) return 0xFF;
+    uint32_t off = (ram_bank_eff(g) * 0x2000u + (a - 0xA000u)) & (g->sram_size - 1);
+    return g->sram[off];
+}
+
+static void cart_ram_write(gb_t *g, uint16_t a, uint8_t v) {
+    if (!g->ram_enable) return;
+    if (g->mbc == MBC_2) {
+        if (!g->sram) return;
+        uint8_t *p = &g->sram[a & 0x1FF];
+        v |= 0xF0;
+        if (*p != v) { *p = v; g->sram_dirty = true; }
+        return;
+    }
+    if (g->mbc == MBC_3 && g->ram_bank >= 8) {
+        if (g->ram_bank <= 0x0C) {
+            g->rtc[g->ram_bank - 8] = v;
+            g->rtc_latched[g->ram_bank - 8] = v;
+            if (g->ram_bank == 8) g->rtc_cycles = 0;
+        }
+        return;
+    }
+    if (!g->sram_size) return;
+    uint32_t off = (ram_bank_eff(g) * 0x2000u + (a - 0xA000u)) & (g->sram_size - 1);
+    if (g->sram[off] != v) { g->sram[off] = v; g->sram_dirty = true; }
+}
+
+static void mbc_write(gb_t *g, uint16_t a, uint8_t v) {
+    switch (g->mbc) {
+    case MBC_NONE:
+        return;
+    case MBC_1:
+        if (a < 0x2000) g->ram_enable = (v & 0x0F) == 0x0A;
+        else if (a < 0x4000) { g->rom_bank = v & 0x1F; if (!g->rom_bank) g->rom_bank = 1; }
+        else if (a < 0x6000) g->rom_bank_hi = v & 3;
+        else g->mbc1_mode = v & 1;
+        break;
+    case MBC_2:
+        if (a < 0x4000) {
+            if (a & 0x100) { g->rom_bank = v & 0x0F; if (!g->rom_bank) g->rom_bank = 1; }
+            else g->ram_enable = (v & 0x0F) == 0x0A;
+        }
+        break;
+    case MBC_3:
+        if (a < 0x2000) g->ram_enable = (v & 0x0F) == 0x0A;
+        else if (a < 0x4000) { g->rom_bank = v & 0x7F; if (!g->rom_bank) g->rom_bank = 1; }
+        else if (a < 0x6000) g->ram_bank = v;
+        else {
+            if (g->rtc_latch_state == 0 && v == 1) memcpy(g->rtc_latched, g->rtc, 5);
+            g->rtc_latch_state = v;
+        }
+        break;
+    case MBC_5:
+        if (a < 0x2000) g->ram_enable = (v & 0x0F) == 0x0A;
+        else if (a < 0x3000) g->rom_bank = (g->rom_bank & 0x100) | v;
+        else if (a < 0x4000) g->rom_bank = (g->rom_bank & 0xFF) | ((v & 1) << 8);
+        else if (a < 0x6000) g->ram_bank = v & 0x0F;
+        break;
+    }
+    update_map(g);
+}
+
+static void update_map(gb_t *g) {
+    uint32_t b0 = 0, bx = (uint32_t)g->rom_bank;
+    if (g->mbc == MBC_1) {
+        bx = ((uint32_t)g->rom_bank_hi << 5) | (uint32_t)g->rom_bank;
+        if (g->mbc1_mode) b0 = (uint32_t)g->rom_bank_hi << 5;
+    }
+    if (g->mbc == MBC_NONE) bx = 1;
+    b0 &= g->rom_banks - 1;
+    bx &= g->rom_banks - 1;
+    for (int i = 0; i < 4; i++) {
+        g->rmap[i]     = g->rom + b0 * 0x4000u + i * 0x1000u;
+        g->rmap[4 + i] = g->rom + bx * 0x4000u + i * 0x1000u;
+        g->wmap[i] = g->wmap[4 + i] = NULL;
+    }
+    g->rmap[8] = g->wmap[8] = g->vram[g->vram_bank];
+    g->rmap[9] = g->wmap[9] = g->vram[g->vram_bank] + 0x1000;
+
+    g->rmap[0xA] = g->rmap[0xB] = NULL;
+    g->wmap[0xA] = g->wmap[0xB] = NULL;
+    if (g->ram_enable && g->sram_size >= 0x2000 && g->mbc != MBC_2 &&
+        !(g->mbc == MBC_3 && g->ram_bank >= 8)) {
+        uint8_t *p = g->sram + ((ram_bank_eff(g) * 0x2000u) & (g->sram_size - 1));
+        g->rmap[0xA] = p;
+        g->rmap[0xB] = p + 0x1000;
+    }
+    g->rmap[0xC] = g->wmap[0xC] = g->wram[0];
+    g->rmap[0xD] = g->wmap[0xD] = g->wram[g->wram_bank];
+    g->rmap[0xE] = g->wmap[0xE] = g->wram[0];
+    g->rmap[0xF] = NULL;
+    g->wmap[0xF] = NULL;
+}
+
+static uint8_t rd_slow(gb_t *g, uint16_t a) {
+    if (a < 0xC000) return cart_ram_read(g, a);
+    if (a < 0xFE00) return g->wram[g->wram_bank][a & 0xFFF];
+    if (a < 0xFEA0) return g->oam[a - 0xFE00];
+    if (a < 0xFF00) return 0xFF;
+    if (a < 0xFF80) return io_read(g, a & 0x7F);
+    if (a < 0xFFFF) return g->hram[a & 0x7F];
+    return g->ie;
+}
+
+static inline uint8_t rd(gb_t *g, uint16_t a) {
+    const uint8_t *p = g->rmap[a >> 12];
+    if (p) return p[a & 0xFFF];
+    return rd_slow(g, a);
+}
+
+static void wr_slow(gb_t *g, uint16_t a, uint8_t v) {
+    if (a < 0x8000) { mbc_write(g, a, v); return; }
+    if (a < 0xC000) { cart_ram_write(g, a, v); return; }
+    if (a < 0xFE00) { g->wram[g->wram_bank][a & 0xFFF] = v; return; }
+    if (a < 0xFEA0) { g->oam[a - 0xFE00] = v; return; }
+    if (a < 0xFF00) return;
+    if (a < 0xFF80) { io_write(g, a & 0x7F, v); return; }
+    if (a < 0xFFFF) { g->hram[a & 0x7F] = v; return; }
+    g->ie = v;
+}
+
+static inline void wr(gb_t *g, uint16_t a, uint8_t v) {
+    uint8_t *p = g->wmap[a >> 12];
+    if (p) { p[a & 0xFFF] = v; return; }
+    wr_slow(g, a, v);
+}
+
+/* ======================================================================
+ * IO registers
+ * ==================================================================== */
+static const uint8_t apu_read_mask[0x30] = {
+    0x80,0x3F,0x00,0xFF,0xBF, 0xFF,0x3F,0x00,0xFF,0xBF,
+    0x7F,0xFF,0x9F,0xFF,0xBF, 0xFF,0xFF,0x00,0x00,0xBF,
+    0x00,0x00,0x70, 0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
+};
+
+static uint16_t cgb_color(const uint8_t *pal, int idx) {
+    uint16_t c = pal[idx * 2] | (pal[idx * 2 + 1] << 8);
+    return gb_rgb(c & 31, (c >> 5) & 31, (c >> 10) & 31);
+}
+
+static uint8_t io_read(gb_t *g, uint8_t r) {
+    if (r) gb_sync(g);
+    switch (r) {
+    case 0x00: {
+        uint8_t sel = g->io[0] & 0x30, low = 0x0F;
+        if (!(sel & 0x10)) low &= ~(g->keys & 0x0F);
+        if (!(sel & 0x20)) low &= ~(g->keys >> 4);
+        return 0xC0 | sel | low;
+    }
+    case 0x02: return g->io[2] | (g->cgb ? 0x7C : 0x7E);
+    case 0x04: return (uint8_t)(g->div >> 8);
+    case 0x07: return g->io[7] | 0xF8;
+    case 0x0F: return g->io[0x0F] | 0xE0;
+    case 0x41: {
+        uint8_t v = 0x80 | (g->io[0x41] & 0x78);
+        if (g->io[0x40] & 0x80) {
+            v |= g->ppu_mode;
+            if (g->ly == g->io[0x45]) v |= 4;
+        }
+        return v;
+    }
+    case 0x44: return (g->io[0x40] & 0x80) ? g->ly : 0;
+    case 0x4D: return g->cgb ? (0x7E | (g->double_speed ? 0x80 : 0) | (g->io[0x4D] & 1)) : 0xFF;
+    case 0x4F: return g->cgb ? (0xFE | g->vram_bank) : 0xFF;
+    case 0x55:
+        if (!g->cgb) return 0xFF;
+        return g->hdma_len <= 0 ? 0xFF : (uint8_t)((g->hdma_len - 1) & 0x7F);
+    case 0x68: case 0x6A: return g->cgb ? (g->io[r] | 0x40) : 0xFF;
+    case 0x69: return g->cgb ? g->bgpal[g->io[0x68] & 0x3F] : 0xFF;
+    case 0x6B: return g->cgb ? g->objpal[g->io[0x6A] & 0x3F] : 0xFF;
+    case 0x70: return g->cgb ? (0xF8 | g->wram_bank) : 0xFF;
+    }
+    if (r >= 0x10 && r < 0x40) {
+        apu_sync(g);
+        if (r >= 0x30) return g->wave[r - 0x30];
+        if (r == 0x26) {
+            uint8_t v = 0x70 | (g->apu_on ? 0x80 : 0);
+            for (int i = 0; i < 4; i++) if (g->ch[i].on) v |= 1 << i;
+            return v;
+        }
+        return g->io[r] | apu_read_mask[r - 0x10];
+    }
+    if (r >= 0x4C) {
+        if (r == 0x4C || r == 0x56 || (r >= 0x6C && r != 0x70)) return g->cgb ? g->io[r] : 0xFF;
+        return 0xFF;
+    }
+    return g->io[r];
+}
+
+static void hdma_block(gb_t *g) {
+    for (int i = 0; i < 16; i++)
+        g->vram[g->vram_bank][(g->hdma_dst + i) & 0x1FFF] = rd(g, (uint16_t)(g->hdma_src + i));
+    g->hdma_src += 16;
+    g->hdma_dst += 16;
+}
+
+static void io_write_(gb_t *g, uint8_t r, uint8_t v);
+static void io_write(gb_t *g, uint8_t r, uint8_t v) {
+    gb_sync(g);
+    io_write_(g, r, v);
+    schedule(g);
+}
+
+static void io_write_(gb_t *g, uint8_t r, uint8_t v) {
+    if (r >= 0x10 && r < 0x40) { apu_write(g, r, v); return; }
+    switch (r) {
+    case 0x00: g->io[0] = v & 0x30; return;
+    case 0x02:
+        g->io[2] = v & 0x83;
+        if ((v & 0x81) == 0x81) {
+            if (g->serial_cb) g->serial_cb(g, g->io[1]);
+            g->serial_timer = 4096;
+        }
+        return;
+    case 0x04: g->div = 0; return;
+    case 0x07: g->io[7] = v & 7; return;
+    case 0x0F: g->io[0x0F] = v & 0x1F; return;
+    case 0x40: {
+        bool was = g->io[0x40] & 0x80, now = v & 0x80;
+        g->io[0x40] = v;
+        if (was && !now) {
+            g->ly = 0; g->ppu_mode = 0; g->ppu_clock = 0; g->lcd_off_clock = 0;
+            g->stat_line = false;
+        } else if (!was && now) {
+            g->ly = 0; g->ppu_mode = 2; g->ppu_clock = 0; g->wly = 0;
+            stat_update(g);
+        }
+        return;
+    }
+    case 0x41: g->io[0x41] = v & 0x78; stat_update(g); return;
+    case 0x44: return;
+    case 0x45: g->io[0x45] = v; if (g->io[0x40] & 0x80) stat_update(g); return;
+    case 0x46: {
+        g->io[0x46] = v;
+        uint16_t src = (uint16_t)v << 8;
+        for (int i = 0; i < 0xA0; i++) g->oam[i] = rd(g, (uint16_t)(src + i));
+        return;
+    }
+    case 0x4D: if (g->cgb) g->io[0x4D] = v & 1; return;
+    case 0x4F: if (g->cgb) { g->vram_bank = v & 1; update_map(g); } return;
+    case 0x55:
+        if (!g->cgb) return;
+        g->io[0x55] = v;
+        if (g->hdma_len > 0 && !(v & 0x80)) { g->hdma_len = -1; return; }
+        g->hdma_src = ((g->io[0x51] << 8) | g->io[0x52]) & 0xFFF0;
+        g->hdma_dst = ((g->io[0x53] << 8) | g->io[0x54]) & 0x1FF0;
+        if (v & 0x80) {
+            g->hdma_len = (v & 0x7F) + 1;
+        } else {
+            int n = (v & 0x7F) + 1;
+            while (n--) hdma_block(g);
+            g->hdma_len = -1;
+        }
+        return;
+    case 0x69:
+        if (g->cgb) {
+            int i = g->io[0x68] & 0x3F;
+            g->bgpal[i] = v;
+            g->bgcol[i >> 1] = cgb_color(g->bgpal, i >> 1);
+            if (g->io[0x68] & 0x80) g->io[0x68] = 0x80 | ((i + 1) & 0x3F);
+        }
+        return;
+    case 0x6B:
+        if (g->cgb) {
+            int i = g->io[0x6A] & 0x3F;
+            g->objpal[i] = v;
+            g->objcol[i >> 1] = cgb_color(g->objpal, i >> 1);
+            if (g->io[0x6A] & 0x80) g->io[0x6A] = 0x80 | ((i + 1) & 0x3F);
+        }
+        return;
+    case 0x70:
+        if (g->cgb) { g->wram_bank = (v & 7) ? (v & 7) : 1; update_map(g); }
+        return;
+    }
+    g->io[r] = v;
+}
+
+/* ======================================================================
+ * Timer / serial / RTC
+ * ==================================================================== */
+static inline void timer_tick(gb_t *g, int cyc) {
+    uint32_t old = g->div, nw = old + (uint32_t)cyc;
+    if (g->io[7] & 4) {
+        static const int sh[4] = {10, 4, 6, 8};
+        int s = sh[g->io[7] & 3];
+        uint32_t n = (nw >> s) - (old >> s);
+        while (n--) {
+            if (++g->io[5] == 0) { g->io[5] = g->io[6]; IF |= 4; }
+        }
+    }
+    g->div = nw & 0xFFFF;
+}
+
+static void rtc_second(gb_t *g) {
+    uint8_t *r = g->rtc;
+    if (r[4] & 0x40) return;
+    if (++r[0] != 60) { r[0] &= 63; return; }
+    r[0] = 0;
+    if (++r[1] != 60) { r[1] &= 63; return; }
+    r[1] = 0;
+    if (++r[2] != 24) { r[2] &= 31; return; }
+    r[2] = 0;
+    uint16_t d = (uint16_t)(r[3] | ((r[4] & 1) << 8)) + 1;
+    if (d > 511) { d = 0; r[4] |= 0x80; }
+    r[3] = d & 0xFF;
+    r[4] = (r[4] & 0xFE) | (d >> 8);
+}
+
+/* ======================================================================
+ * PPU
+ * ==================================================================== */
+static void stat_update(gb_t *g) {
+    uint8_t s = g->io[0x41];
+    bool line = false;
+    if ((s & 0x40) && g->ly == g->io[0x45]) line = true;
+    if ((s & 0x08) && g->ppu_mode == 0) line = true;
+    if ((s & 0x10) && g->ppu_mode == 1) line = true;
+    if ((s & 0x20) && g->ppu_mode == 2) line = true;
+    if (line && !g->stat_line) IF |= 2;
+    g->stat_line = line;
+}
+
+/* bit-interleave tables: tile row bytes -> 8 packed 2-bit pixels.
+ * pixel px (0 = leftmost) ends up in bits (15-2px):(14-2px). */
+static uint16_t ilv[256], ilv_flip[256];
+
+static void init_tables(void) {
+    if (ilv[1]) return;
+    for (int v = 0; v < 256; v++) {
+        uint16_t a = 0, b = 0;
+        for (int i = 0; i < 8; i++) if (v & (1 << i)) { a |= (uint16_t)(1 << (2 * i)); b |= (uint16_t)(1 << (2 * (7 - i))); }
+        ilv[v] = a; ilv_flip[v] = b;
+    }
+}
+
+static inline uint32_t tile_pattern(uint8_t lo, uint8_t hi, bool flip) {
+    return flip ? (uint32_t)(ilv_flip[lo] | (ilv_flip[hi] << 1)) : (uint32_t)(ilv[lo] | (ilv[hi] << 1));
+}
+
+#if defined(N64)
+/* allocate the output row's cache lines without reading RDRAM first
+ * (only for cached KSEG0 addresses; the whole row is always overwritten) */
+static inline void cache_create_row(uint16_t *out) {
+    uintptr_t p = (uintptr_t)out;
+    if ((p & 15) || (p & 0xE0000000u) != 0x80000000u) return;
+    for (int i = 0; i < GB_W * 2; i += 16)
+        __asm__ volatile("cache 0x0D, 0(%0)" :: "r"(p + i) : "memory");
+}
+#else
+static inline void cache_create_row(uint16_t *out) { (void)out; }
+#endif
+
+#define PX(k) out[x + (k)] = pal[(pat >> (14 - 2 * (k))) & 3]
+#define BGI(k) lb[x + (k)] = (uint8_t)(((pat >> (14 - 2 * (k))) & 3) | prio)
+
+static void draw_tiles(gb_t *g, uint16_t *restrict out, int x, int x1, uint16_t map, int sx, int sy, bool need_bg) {
+    uint8_t lcdc = g->io[0x40];
+    bool unsigned_idx = lcdc & 0x10;
+    int fy = sy & 7;
+    const uint8_t *maprow = &g->vram[0][map + ((sy >> 3) & 31) * 32];
+    const uint8_t *attrrow = &g->vram[1][map + ((sy >> 3) & 31) * 32];
+    uint8_t *restrict lb = g->line_bg;
+    uint16_t dmgpal[4];
+    if (!g->cgb) {
+        uint8_t bgp = g->io[0x47];
+        for (int i = 0; i < 4; i++) dmgpal[i] = g->dmg_pal[(bgp >> (i * 2)) & 3];
+    }
+    while (x < x1) {
+        int tx = (sx >> 3) & 31;
+        uint8_t tile = maprow[tx];
+        uint8_t attr = g->cgb ? attrrow[tx] : 0;
+        int row = (attr & 0x40) ? 7 - fy : fy;
+        uint16_t taddr = unsigned_idx ? tile * 16 : (uint16_t)(0x1000 + (int8_t)tile * 16);
+        const uint8_t *tb = &g->vram[(attr >> 3) & 1][taddr + row * 2];
+        uint32_t pat = tile_pattern(tb[0], tb[1], attr & 0x20);
+        const uint16_t *restrict pal = g->cgb ? &g->bgcol[(attr & 7) * 4] : dmgpal;
+        uint8_t prio = attr & 0x80;
+        int px = sx & 7, n = 8 - px;
+        if (n > x1 - x) n = x1 - x;
+        if (n == 8) {
+            PX(0); PX(1); PX(2); PX(3); PX(4); PX(5); PX(6); PX(7);
+            if (need_bg) { BGI(0); BGI(1); BGI(2); BGI(3); BGI(4); BGI(5); BGI(6); BGI(7); }
+        } else {
+            pat <<= 2 * px;
+            for (int k = 0; k < n; k++) {
+                PX(k);
+                if (need_bg) BGI(k);
+            }
+        }
+        x += n; sx += n;
+    }
+}
+
+static void render_line(gb_t *g) {
+    uint8_t lcdc = g->io[0x40];
+    int ly = g->ly;
+    int wx = g->io[0x4B] - 7, wy = g->io[0x4A];
+    bool win = (lcdc & 0x20) && wy <= ly && wx < GB_W && (g->cgb || (lcdc & 1));
+
+    if (g->skip_render || !g->fb) {
+        if (win) g->wly++;
+        return;
+    }
+    uint16_t *out = g->fb + ly * g->fb_stride;
+    cache_create_row(out);
+
+    /* sprite selection first: BG priority info is only needed with sprites */
+    int idx[10], n = 0;
+    int h = (lcdc & 4) ? 16 : 8;
+    if (lcdc & 2) {
+        const uint8_t *o = g->oam;
+        for (int i = 0; i < 40 && n < 10; i++, o += 4) {
+            int y = o[0] - 16;
+            if (ly >= y && ly < y + h) idx[n++] = i;
+        }
+    }
+
+    if (g->cgb || (lcdc & 1)) {
+        int bgend = win ? (wx < 0 ? 0 : wx) : GB_W;
+        uint16_t bgmap = (lcdc & 0x08) ? 0x1C00 : 0x1800;
+        if (bgend > 0)
+            draw_tiles(g, out, 0, bgend, bgmap, g->io[0x43], (g->io[0x42] + ly) & 0xFF, n > 0);
+        if (win) {
+            uint16_t wmap = (lcdc & 0x40) ? 0x1C00 : 0x1800;
+            draw_tiles(g, out, bgend, GB_W, wmap, bgend - wx, g->wly, n > 0);
+            g->wly++;
+        }
+    } else {
+        uint16_t c = g->dmg_pal[0];
+        for (int x = 0; x < GB_W; x++) out[x] = c;
+        if (n) memset(g->line_bg, 0, GB_W);
+    }
+    if (!n) return;
+
+    if (!g->cgb) { /* DMG: lower X wins, then lower OAM index */
+        for (int i = 1; i < n; i++) {
+            int t = idx[i], j = i - 1;
+            while (j >= 0 && g->oam[idx[j] * 4 + 1] > g->oam[t * 4 + 1]) { idx[j + 1] = idx[j]; j--; }
+            idx[j + 1] = t;
+        }
+    }
+    uint8_t owned[GB_W + 16];          /* +8 margin each side: no bounds checks per pixel */
+    memset(owned, 0, sizeof owned);
+    owned[0] = 0;
+    bool bg_master = lcdc & 1;
+    uint16_t obp[2][4];
+    if (!g->cgb) {
+        for (int i = 0; i < 4; i++) {
+            obp[0][i] = g->dmg_pal[(g->io[0x48] >> (i * 2)) & 3];
+            obp[1][i] = g->dmg_pal[(g->io[0x49] >> (i * 2)) & 3];
+        }
+    }
+    for (int k = 0; k < n; k++) {
+        const uint8_t *o = &g->oam[idx[k] * 4];
+        int sy = o[0] - 16, sx = o[1] - 8;
+        if (sx <= -8 || sx >= GB_W) continue;
+        uint8_t tile = o[2], attr = o[3];
+        int row = ly - sy;
+        if (attr & 0x40) row = h - 1 - row;
+        if (h == 16) tile &= 0xFE;
+        int bank = g->cgb ? (attr >> 3) & 1 : 0;
+        const uint8_t *tb = &g->vram[bank][tile * 16 + row * 2];
+        if (!(tb[0] | tb[1])) continue;   /* fully transparent row */
+        uint32_t pat = tile_pattern(tb[0], tb[1], attr & 0x20);
+        const uint16_t *restrict pal = g->cgb ? &g->objcol[(attr & 7) * 4] : obp[(attr >> 4) & 1];
+        /* sprite pixel hidden when BG colour != 0 and (bg & pm) != 0:
+         * pm = 0xFF if this sprite is behind BG, 0x80 = CGB per-tile BG priority
+         * (never set on DMG), 0 when CGB master priority is off */
+        uint8_t pm = (g->cgb && !bg_master) ? 0 : ((attr & 0x80) ? 0xFF : 0x80);
+        int p0 = sx < 0 ? -sx : 0, p1 = sx > GB_W - 8 ? GB_W - sx : 8;
+        pat <<= 2 * p0;
+        uint8_t *restrict ow = &owned[sx + 8];
+        const uint8_t *restrict bgl = &g->line_bg[sx];
+        uint16_t *restrict o2 = &out[sx];
+        for (int px = p0; px < p1; px++, pat <<= 2) {
+            int ci = (pat >> 14) & 3;
+            if (!ci || ow[px]) continue;
+            ow[px] = 1;
+            uint8_t bg = bgl[px];
+            if ((bg & 3) && (bg & pm)) continue;
+            o2[px] = pal[ci];
+        }
+    }
+}
+
+static void ppu_tick(gb_t *g, int dots) {
+    if (!(g->io[0x40] & 0x80)) {
+        g->lcd_off_clock += dots;
+        if (g->lcd_off_clock >= GB_CYCLES_PER_FRAME) {
+            g->lcd_off_clock -= GB_CYCLES_PER_FRAME;
+            g->frame_done = true;
+        }
+        return;
+    }
+    g->ppu_clock += dots;
+    for (;;) {
+        switch (g->ppu_mode) {
+        case 2:
+            if (g->ppu_clock < 80) return;
+            g->ppu_clock -= 80;
+            g->ppu_mode = 3;
+            render_line(g);
+            break;
+        case 3:
+            if (g->ppu_clock < 172) return;
+            g->ppu_clock -= 172;
+            g->ppu_mode = 0;
+            if (g->hdma_len > 0) {
+                hdma_block(g);
+                if (--g->hdma_len == 0) g->hdma_len = -1;
+            }
+            stat_update(g);
+            break;
+        case 0:
+            if (g->ppu_clock < 204) return;
+            g->ppu_clock -= 204;
+            g->ly++;
+            if (g->ly == 144) {
+                g->ppu_mode = 1;
+                IF |= 1;
+                g->frame_done = true;
+            } else {
+                g->ppu_mode = 2;
+            }
+            stat_update(g);
+            break;
+        case 1:
+            if (g->ppu_clock < 456) return;
+            g->ppu_clock -= 456;
+            g->ly++;
+            if (g->ly == 154) { g->ly = 0; g->wly = 0; g->ppu_mode = 2; }
+            stat_update(g);
+            break;
+        }
+    }
+}
+
+/* dots until the PPU changes state (used to fast-forward HALT) */
+static int ppu_dots_left(gb_t *g) {
+    if (!(g->io[0x40] & 0x80)) return GB_CYCLES_PER_FRAME - (int)g->lcd_off_clock;
+    static const int len[4] = {204, 456, 80, 172};
+    return len[g->ppu_mode] - g->ppu_clock;
+}
+
+/* ======================================================================
+ * APU
+ * ==================================================================== */
+static const uint8_t duty_tab[4][8] = {
+    {0,0,0,0,0,0,0,1}, {1,0,0,0,0,0,0,1}, {1,0,0,0,0,1,1,1}, {0,1,1,1,1,1,1,0},
+};
+
+static inline int chan_period(gb_t *g, int n) {
+    gb_chan_t *c = &g->ch[n];
+    if (n < 2) return (2048 - c->freq) * 4;
+    if (n == 2) return (2048 - c->freq) * 2;
+    uint8_t nr43 = g->io[0x22];
+    int r = nr43 & 7, s = nr43 >> 4;
+    int div = r ? r * 16 : 8;
+    return div << s;
+}
+
+static int sweep_calc(gb_chan_t *c) {
+    int d = c->sweep_shadow >> c->sweep_shift;
+    int f = c->sweep_dir ? c->sweep_shadow - d : c->sweep_shadow + d;
+    if (c->sweep_dir) c->sweep_neg = true;
+    if (f > 2047) c->on = false;
+    return f;
+}
+
+static void chan_trigger(gb_t *g, int n) {
+    gb_chan_t *c = &g->ch[n];
+    static const uint8_t envreg[4] = {0x12, 0x17, 0, 0x21};
+    c->on = c->dac;
+    if (c->length == 0) c->length = (n == 2) ? 256 : 64;
+    c->timer = chan_period(g, n);
+    if (n != 2) {
+        uint8_t e = g->io[envreg[n]];
+        c->volume = e >> 4;
+        c->env_dir = (e >> 3) & 1;
+        c->env_period = e & 7;
+        c->env_timer = c->env_period;
+    }
+    if (n == 2) c->pos = 0;
+    if (n == 3) c->lfsr = 0x7FFF;
+    if (n == 0) {
+        c->sweep_shadow = c->freq;
+        c->sweep_timer = c->sweep_period ? c->sweep_period : 8;
+        c->sweep_en = c->sweep_period || c->sweep_shift;
+        c->sweep_neg = false;
+        if (c->sweep_shift) sweep_calc(c);
+    }
+}
+
+static void frame_seq(gb_t *g) {
+    int s = g->fs_step;
+    if (!(s & 1)) {
+        for (int i = 0; i < 4; i++) {
+            gb_chan_t *c = &g->ch[i];
+            if (c->length_en && c->length > 0 && --c->length == 0) c->on = false;
+        }
+    }
+    if (s == 2 || s == 6) {
+        gb_chan_t *c = &g->ch[0];
+        if (--c->sweep_timer <= 0) {
+            c->sweep_timer = c->sweep_period ? c->sweep_period : 8;
+            if (c->sweep_en && c->sweep_period) {
+                int f = sweep_calc(c);
+                if (f <= 2047 && c->sweep_shift) {
+                    c->sweep_shadow = c->freq = f;
+                    sweep_calc(c);
+                }
+            }
+        }
+    }
+    if (s == 7) {
+        for (int i = 0; i < 4; i++) {
+            if (i == 2) continue;
+            gb_chan_t *c = &g->ch[i];
+            if (c->env_period && --c->env_timer <= 0) {
+                c->env_timer = c->env_period;
+                if (c->env_dir && c->volume < 15) c->volume++;
+                else if (!c->env_dir && c->volume > 0) c->volume--;
+            }
+        }
+    }
+    g->fs_step = (s + 1) & 7;
+}
+
+static void apu_advance(gb_t *g, int cyc) {
+    g->fs_timer -= cyc;
+    while (g->fs_timer <= 0) { g->fs_timer += 8192; frame_seq(g); }
+    for (int n = 0; n < 4; n++) {
+        gb_chan_t *c = &g->ch[n];
+        if (!c->on) continue;
+        c->timer -= cyc;
+        if (c->timer > 0) continue;
+        int p = chan_period(g, n);
+        if (n < 3) {
+            int steps = 1 + (-c->timer) / p;
+            c->timer += steps * p;
+            c->pos = (c->pos + steps) & (n < 2 ? 7 : 31);
+        } else {
+            bool w7 = g->io[0x22] & 8;
+            while (c->timer <= 0) {
+                c->timer += p;
+                uint16_t x = (c->lfsr ^ (c->lfsr >> 1)) & 1;
+                c->lfsr = (c->lfsr >> 1) | (x << 14);
+                if (w7) c->lfsr = (c->lfsr & ~0x40) | (x << 6);
+            }
+        }
+    }
+}
+
+static inline int chan_out(gb_t *g, int n) {
+    gb_chan_t *c = &g->ch[n];
+    if (!c->dac) return 0;
+    int v = 0;
+    if (c->on) {
+        switch (n) {
+        case 0: case 1: v = duty_tab[c->duty][c->pos] ? c->volume : 0; break;
+        case 2: {
+            int s = g->wave[c->pos >> 1];
+            s = (c->pos & 1) ? (s & 0xF) : (s >> 4);
+            v = c->wave_shift ? s >> (c->wave_shift - 1) : 0;
+            break;
+        }
+        case 3: v = (c->lfsr & 1) ? 0 : c->volume; break;
+        }
+    }
+    return v * 2 - 15;
+}
+
+static int32_t hp_l, hp_r;
+
+static void apu_emit(gb_t *g) {
+    int l = 0, r = 0;
+    if (g->apu_on) {
+        uint8_t nr51 = g->io[0x25];
+        for (int n = 0; n < 4; n++) {
+            int v = chan_out(g, n);
+            if (nr51 & (0x10 << n)) l += v;
+            if (nr51 & (0x01 << n)) r += v;
+        }
+        l *= ((g->io[0x24] >> 4) & 7) + 1;
+        r *= (g->io[0x24] & 7) + 1;
+    }
+    /* scale to ~int16 and remove DC with a simple high-pass filter */
+    int32_t il = l * 60 << 8, ir = r * 60 << 8;
+    int32_t ol = il - hp_l, or_ = ir - hp_r;
+    hp_l = il - ((ol * 255) >> 8);
+    hp_r = ir - ((or_ * 255) >> 8);
+    ol >>= 8; or_ >>= 8;
+    ol = ol > 32767 ? 32767 : ol < -32768 ? -32768 : ol;
+    or_ = or_ > 32767 ? 32767 : or_ < -32768 ? -32768 : or_;
+    if (g->abuf && (g->abuf_w - g->abuf_r) < g->abuf_len) {
+        uint32_t i = (g->abuf_w & (g->abuf_len - 1)) * 2;
+        g->abuf[i] = (int16_t)ol;
+        g->abuf[i + 1] = (int16_t)or_;
+        g->abuf_w++;
+    }
+}
+
+static void apu_sync(gb_t *g) {
+    uint32_t pend = g->apu_pending;
+    g->apu_pending = 0;
+    if (!g->sample_rate) { if (g->apu_on) apu_advance(g, (int)pend); return; }
+    /* fixed-point stepping: no division per sample (DIV = 37 cycles on VR4300) */
+    while (pend) {
+        uint32_t need = (uint32_t)(g->smp_left + 0xFFFF) >> 16;
+        if (need > pend) {
+            if (g->apu_on) apu_advance(g, (int)pend);
+            g->smp_left -= (int32_t)(pend << 16);
+            break;
+        }
+        if (g->apu_on && need) apu_advance(g, (int)need);
+        pend -= need;
+        g->smp_left -= (int32_t)(need << 16);
+        apu_emit(g);
+        g->smp_left += g->smp_step;
+    }
+}
+
+static void audio_timing(gb_t *g) {
+    g->smp_step = g->sample_rate ? (int32_t)(((uint64_t)GB_CLOCK << 16) / g->sample_rate) : 0;
+    g->smp_left = g->smp_step;
+}
+
+static void apu_write(gb_t *g, uint8_t r, uint8_t v) {
+    apu_sync(g);
+    if (r >= 0x30) { g->wave[r - 0x30] = v; return; }
+    if (!g->apu_on && r != 0x26) {
+        /* DMG: length counters stay writable while the APU is powered off */
+        if (!g->cgb) {
+            if (r == 0x11 || r == 0x16) g->ch[r == 0x11 ? 0 : 1].length = 64 - (v & 63);
+            else if (r == 0x1B) g->ch[2].length = 256 - v;
+            else if (r == 0x20) g->ch[3].length = 64 - (v & 63);
+        }
+        return;
+    }
+    g->io[r] = v;
+    gb_chan_t *c;
+    switch (r) {
+    case 0x10: c = &g->ch[0];
+        if (c->sweep_dir && !(v & 8) && c->sweep_neg) c->on = false;
+        c->sweep_period = (v >> 4) & 7; c->sweep_dir = (v >> 3) & 1; c->sweep_shift = v & 7; break;
+    case 0x11: case 0x16: c = &g->ch[r == 0x11 ? 0 : 1];
+        c->duty = v >> 6; c->length = 64 - (v & 63); break;
+    case 0x12: case 0x17: case 0x21: c = &g->ch[r == 0x12 ? 0 : r == 0x17 ? 1 : 3];
+        c->dac = (v & 0xF8) != 0; if (!c->dac) c->on = false; break;
+    case 0x13: case 0x18: case 0x1D: c = &g->ch[r == 0x13 ? 0 : r == 0x18 ? 1 : 2];
+        c->freq = (c->freq & 0x700) | v; break;
+    case 0x14: case 0x19: case 0x1E: case 0x23: {
+        int n = r == 0x14 ? 0 : r == 0x19 ? 1 : r == 0x1E ? 2 : 3;
+        c = &g->ch[n];
+        if (n < 3) c->freq = (c->freq & 0xFF) | ((v & 7) << 8);
+        bool was_en = c->length_en;
+        c->length_en = v & 0x40;
+        /* extra length clock when enabling during a step that won't clock length */
+        bool no_len_next = g->fs_step & 1;
+        if (no_len_next && !was_en && c->length_en && c->length > 0)
+            if (--c->length == 0 && !(v & 0x80)) c->on = false;
+        if (v & 0x80) {
+            bool reload = c->length == 0;
+            chan_trigger(g, n);
+            if (reload && c->length_en && no_len_next) c->length--;
+        }
+        break;
+    }
+    case 0x1A: c = &g->ch[2]; c->dac = v & 0x80; if (!c->dac) c->on = false; break;
+    case 0x1B: g->ch[2].length = 256 - v; break;
+    case 0x1C: g->ch[2].wave_shift = (v >> 5) & 3; break;
+    case 0x20: g->ch[3].length = 64 - (v & 63); break;
+    case 0x26: {
+        bool on = v & 0x80;
+        if (!on && g->apu_on) {
+            for (int i = 0x10; i < 0x26; i++) g->io[i] = 0;
+            for (int i = 0; i < 4; i++) {
+                gb_chan_t *k = &g->ch[i];
+                int len = k->length;
+                uint16_t lfsr = k->lfsr;
+                memset(k, 0, sizeof *k);
+                k->lfsr = lfsr;
+                if (!g->cgb) k->length = len;
+            }
+        }
+        if (on && !g->apu_on) { g->fs_step = 0; g->fs_timer = 8192; }
+        g->apu_on = on;
+        break;
+    }
+    }
+}
+
+uint32_t gb_audio_available(gb_t *g) { return g->abuf_w - g->abuf_r; }
+
+uint32_t gb_audio_read(gb_t *g, int16_t *dst, uint32_t frames) {
+    uint32_t n = 0;
+    while (n < frames && g->abuf_r != g->abuf_w) {
+        uint32_t i = (g->abuf_r & (g->abuf_len - 1)) * 2;
+        dst[n * 2] = g->abuf[i];
+        dst[n * 2 + 1] = g->abuf[i + 1];
+        g->abuf_r++;
+        n++;
+    }
+    return n;
+}
+
+/* ======================================================================
+ * CPU (SM83)
+ * The CPU registers live in local variables while the interpreter runs, so
+ * the compiler keeps them in MIPS registers. The LD/ALU cases were generated
+ * from the original reference interpreter.
+ * ==================================================================== */
+#define RD(a_) rd(g, (uint16_t)(a_))
+#define WR(a_, v_) wr(g, (uint16_t)(a_), (uint8_t)(v_))
+#define rBC ((uint16_t)((B << 8) | C))
+#define rDE ((uint16_t)((D << 8) | E))
+#define rHL ((uint16_t)((H << 8) | L))
+#define SETBC(v) do { uint16_t v_ = (uint16_t)(v); B = v_ >> 8; C = (uint8_t)v_; } while (0)
+#define SETDE(v) do { uint16_t v_ = (uint16_t)(v); D = v_ >> 8; E = (uint8_t)v_; } while (0)
+#define SETHL(v) do { uint16_t v_ = (uint16_t)(v); H = v_ >> 8; L = (uint8_t)v_; } while (0)
+#define IMM8() RD(PC++)
+#define IMM16() ({ uint16_t lo_ = RD(PC); uint16_t hi_ = RD(PC + 1); PC += 2; (uint16_t)(lo_ | (hi_ << 8)); })
+#define PUSH(v) do { uint16_t pv_ = (uint16_t)(v); SP--; WR(SP, pv_ >> 8); SP--; WR(SP, pv_); } while (0)
+#define POP() ({ uint16_t lo_ = RD(SP); SP++; uint16_t hi_ = RD(SP); SP++; (uint16_t)(lo_ | (hi_ << 8)); })
+#define CARRY ((F & FC) ? 1 : 0)
+#define ADD8(v, cin) do { int v_ = (v), c_ = (cin), r_ = A + v_ + c_; \
+    F = (uint8_t)(((r_ & 0xFF) ? 0 : FZ) | (((A & 0xF) + (v_ & 0xF) + c_) > 0xF ? FH : 0) | (r_ > 0xFF ? FC : 0)); A = (uint8_t)r_; } while (0)
+#define SUB8(v, cin, store) do { int v_ = (v), c_ = (cin), r_ = A - v_ - c_; \
+    F = (uint8_t)(((r_ & 0xFF) ? 0 : FZ) | FN | (((A & 0xF) - (v_ & 0xF) - c_) < 0 ? FH : 0) | (r_ < 0 ? FC : 0)); if (store) A = (uint8_t)r_; } while (0)
+#define ALU(op_, v) do { uint8_t av_ = (v); switch (op_) { \
+    case 0: ADD8(av_, 0); break; case 1: ADD8(av_, CARRY); break; \
+    case 2: SUB8(av_, 0, 1); break; case 3: SUB8(av_, CARRY, 1); break; \
+    case 4: A &= av_; F = (uint8_t)((A ? 0 : FZ) | FH); break; \
+    case 5: A ^= av_; F = A ? 0 : FZ; break; \
+    case 6: A |= av_; F = A ? 0 : FZ; break; \
+    default: SUB8(av_, 0, 0); break; } } while (0)
+#define INC8(v) ({ uint8_t iv_ = (v), ir_ = (uint8_t)(iv_ + 1); \
+    F = (uint8_t)((F & FC) | (ir_ ? 0 : FZ) | ((iv_ & 0xF) == 0xF ? FH : 0)); ir_; })
+#define DEC8(v) ({ uint8_t iv_ = (v), ir_ = (uint8_t)(iv_ - 1); \
+    F = (uint8_t)((F & FC) | FN | (ir_ ? 0 : FZ) | ((iv_ & 0xF) == 0 ? FH : 0)); ir_; })
+#define ADDHL(v) do { uint32_t hl_ = rHL, av_ = (v), r_ = hl_ + av_; \
+    F = (uint8_t)((F & FZ) | (((hl_ & 0xFFF) + (av_ & 0xFFF)) > 0xFFF ? FH : 0) | (r_ > 0xFFFF ? FC : 0)); SETHL(r_); } while (0)
+#define SPE8() ({ uint8_t e_ = IMM8(); \
+    F = (uint8_t)((((SP & 0xF) + (e_ & 0xF)) > 0xF ? FH : 0) | (((SP & 0xFF) + e_) > 0xFF ? FC : 0)); (uint16_t)(SP + (int8_t)e_); })
+#define CB_SET(x, r_, c_) do { (x) = (uint8_t)(r_); F = (uint8_t)(((x) ? 0 : FZ) | ((c_) ? FC : 0)); } while (0)
+#define CB_RLC(x)  do { uint8_t v_ = (x); CB_SET(x, (v_ << 1) | (v_ >> 7), v_ >> 7); } while (0)
+#define CB_RRC(x)  do { uint8_t v_ = (x); CB_SET(x, (v_ >> 1) | (v_ << 7), v_ & 1); } while (0)
+#define CB_RL(x)   do { uint8_t v_ = (x); CB_SET(x, (v_ << 1) | CARRY, v_ >> 7); } while (0)
+#define CB_RR(x)   do { uint8_t v_ = (x); CB_SET(x, (v_ >> 1) | (CARRY << 7), v_ & 1); } while (0)
+#define CB_SLA(x)  do { uint8_t v_ = (x); CB_SET(x, v_ << 1, v_ >> 7); } while (0)
+#define CB_SRA(x)  do { uint8_t v_ = (x); CB_SET(x, (v_ >> 1) | (v_ & 0x80), v_ & 1); } while (0)
+#define CB_SWAP(x) do { uint8_t v_ = (x); CB_SET(x, (v_ >> 4) | (v_ << 4), 0); } while (0)
+#define CB_SRL(x)  do { uint8_t v_ = (x); CB_SET(x, v_ >> 1, v_ & 1); } while (0)
+#define CB_BIT(b, v) do { F = (uint8_t)((F & FC) | FH | (((v) & (1 << (b))) ? 0 : FZ)); } while (0)
+
+/* Runs instructions until the next scheduled event (or end of frame). */
+static void cpu_run(gb_t *g) {
+    uint8_t A = g->a, F = g->f, B = g->b, C = g->c, D = g->d, E = g->e, H = g->h, L = g->l;
+    uint16_t SP = g->sp, PC = g->pc;
+    while (g->pending < g->next_event && !g->frame_done) {
+        int cyc;
+        uint8_t pend = g->ie & IF & 0x1F;
+        if (pend) {
+            g->halted = false;
+            if (g->ime) {
+                int i = 0;
+                while (!(pend & (1 << i))) i++;
+                IF &= ~(1 << i);
+                g->ime = false;
+                g->ime_pending = false;
+                PUSH(PC);
+                PC = (uint16_t)(0x40 + i * 8);
+                g->pending += 20;
+                continue;
+            }
+        }
+        if (g->halted) {
+            int c2 = g->next_event - g->pending;
+            if (c2 < 4) c2 = 4;
+            g->pending += (c2 + 3) & ~3;
+            continue;
+        }
+        if (g->ime_pending) { g->ime_pending = false; g->ime = true; }
+
+        uint8_t op = RD(PC);
+        if (g->halt_bug) g->halt_bug = false; else PC++;
+
+        uint16_t t;
+        uint8_t v;
+        (void)t; (void)v;
+        switch (op) {
+    case 0x40: cyc = 4; break;
+    case 0x41: B = C; cyc = 4; break;
+    case 0x42: B = D; cyc = 4; break;
+    case 0x43: B = E; cyc = 4; break;
+    case 0x44: B = H; cyc = 4; break;
+    case 0x45: B = L; cyc = 4; break;
+    case 0x46: B = RD(rHL); cyc = 8; break;
+    case 0x47: B = A; cyc = 4; break;
+    case 0x48: C = B; cyc = 4; break;
+    case 0x49: cyc = 4; break;
+    case 0x4A: C = D; cyc = 4; break;
+    case 0x4B: C = E; cyc = 4; break;
+    case 0x4C: C = H; cyc = 4; break;
+    case 0x4D: C = L; cyc = 4; break;
+    case 0x4E: C = RD(rHL); cyc = 8; break;
+    case 0x4F: C = A; cyc = 4; break;
+    case 0x50: D = B; cyc = 4; break;
+    case 0x51: D = C; cyc = 4; break;
+    case 0x52: cyc = 4; break;
+    case 0x53: D = E; cyc = 4; break;
+    case 0x54: D = H; cyc = 4; break;
+    case 0x55: D = L; cyc = 4; break;
+    case 0x56: D = RD(rHL); cyc = 8; break;
+    case 0x57: D = A; cyc = 4; break;
+    case 0x58: E = B; cyc = 4; break;
+    case 0x59: E = C; cyc = 4; break;
+    case 0x5A: E = D; cyc = 4; break;
+    case 0x5B: cyc = 4; break;
+    case 0x5C: E = H; cyc = 4; break;
+    case 0x5D: E = L; cyc = 4; break;
+    case 0x5E: E = RD(rHL); cyc = 8; break;
+    case 0x5F: E = A; cyc = 4; break;
+    case 0x60: H = B; cyc = 4; break;
+    case 0x61: H = C; cyc = 4; break;
+    case 0x62: H = D; cyc = 4; break;
+    case 0x63: H = E; cyc = 4; break;
+    case 0x64: cyc = 4; break;
+    case 0x65: H = L; cyc = 4; break;
+    case 0x66: H = RD(rHL); cyc = 8; break;
+    case 0x67: H = A; cyc = 4; break;
+    case 0x68: L = B; cyc = 4; break;
+    case 0x69: L = C; cyc = 4; break;
+    case 0x6A: L = D; cyc = 4; break;
+    case 0x6B: L = E; cyc = 4; break;
+    case 0x6C: L = H; cyc = 4; break;
+    case 0x6D: cyc = 4; break;
+    case 0x6E: L = RD(rHL); cyc = 8; break;
+    case 0x6F: L = A; cyc = 4; break;
+    case 0x70: WR(rHL, B); cyc = 8; break;
+    case 0x71: WR(rHL, C); cyc = 8; break;
+    case 0x72: WR(rHL, D); cyc = 8; break;
+    case 0x73: WR(rHL, E); cyc = 8; break;
+    case 0x74: WR(rHL, H); cyc = 8; break;
+    case 0x75: WR(rHL, L); cyc = 8; break;
+    case 0x76: /* HALT */
+        if (!g->ime && (g->ie & IF & 0x1F)) g->halt_bug = true; else g->halted = true;
+        cyc = 4; break;
+    case 0x77: WR(rHL, A); cyc = 8; break;
+    case 0x78: A = B; cyc = 4; break;
+    case 0x79: A = C; cyc = 4; break;
+    case 0x7A: A = D; cyc = 4; break;
+    case 0x7B: A = E; cyc = 4; break;
+    case 0x7C: A = H; cyc = 4; break;
+    case 0x7D: A = L; cyc = 4; break;
+    case 0x7E: A = RD(rHL); cyc = 8; break;
+    case 0x7F: cyc = 4; break;
+    case 0x80: ALU(0, B); cyc = 4; break;
+    case 0x81: ALU(0, C); cyc = 4; break;
+    case 0x82: ALU(0, D); cyc = 4; break;
+    case 0x83: ALU(0, E); cyc = 4; break;
+    case 0x84: ALU(0, H); cyc = 4; break;
+    case 0x85: ALU(0, L); cyc = 4; break;
+    case 0x86: ALU(0, RD(rHL)); cyc = 8; break;
+    case 0x87: ALU(0, A); cyc = 4; break;
+    case 0x88: ALU(1, B); cyc = 4; break;
+    case 0x89: ALU(1, C); cyc = 4; break;
+    case 0x8A: ALU(1, D); cyc = 4; break;
+    case 0x8B: ALU(1, E); cyc = 4; break;
+    case 0x8C: ALU(1, H); cyc = 4; break;
+    case 0x8D: ALU(1, L); cyc = 4; break;
+    case 0x8E: ALU(1, RD(rHL)); cyc = 8; break;
+    case 0x8F: ALU(1, A); cyc = 4; break;
+    case 0x90: ALU(2, B); cyc = 4; break;
+    case 0x91: ALU(2, C); cyc = 4; break;
+    case 0x92: ALU(2, D); cyc = 4; break;
+    case 0x93: ALU(2, E); cyc = 4; break;
+    case 0x94: ALU(2, H); cyc = 4; break;
+    case 0x95: ALU(2, L); cyc = 4; break;
+    case 0x96: ALU(2, RD(rHL)); cyc = 8; break;
+    case 0x97: ALU(2, A); cyc = 4; break;
+    case 0x98: ALU(3, B); cyc = 4; break;
+    case 0x99: ALU(3, C); cyc = 4; break;
+    case 0x9A: ALU(3, D); cyc = 4; break;
+    case 0x9B: ALU(3, E); cyc = 4; break;
+    case 0x9C: ALU(3, H); cyc = 4; break;
+    case 0x9D: ALU(3, L); cyc = 4; break;
+    case 0x9E: ALU(3, RD(rHL)); cyc = 8; break;
+    case 0x9F: ALU(3, A); cyc = 4; break;
+    case 0xA0: ALU(4, B); cyc = 4; break;
+    case 0xA1: ALU(4, C); cyc = 4; break;
+    case 0xA2: ALU(4, D); cyc = 4; break;
+    case 0xA3: ALU(4, E); cyc = 4; break;
+    case 0xA4: ALU(4, H); cyc = 4; break;
+    case 0xA5: ALU(4, L); cyc = 4; break;
+    case 0xA6: ALU(4, RD(rHL)); cyc = 8; break;
+    case 0xA7: ALU(4, A); cyc = 4; break;
+    case 0xA8: ALU(5, B); cyc = 4; break;
+    case 0xA9: ALU(5, C); cyc = 4; break;
+    case 0xAA: ALU(5, D); cyc = 4; break;
+    case 0xAB: ALU(5, E); cyc = 4; break;
+    case 0xAC: ALU(5, H); cyc = 4; break;
+    case 0xAD: ALU(5, L); cyc = 4; break;
+    case 0xAE: ALU(5, RD(rHL)); cyc = 8; break;
+    case 0xAF: ALU(5, A); cyc = 4; break;
+    case 0xB0: ALU(6, B); cyc = 4; break;
+    case 0xB1: ALU(6, C); cyc = 4; break;
+    case 0xB2: ALU(6, D); cyc = 4; break;
+    case 0xB3: ALU(6, E); cyc = 4; break;
+    case 0xB4: ALU(6, H); cyc = 4; break;
+    case 0xB5: ALU(6, L); cyc = 4; break;
+    case 0xB6: ALU(6, RD(rHL)); cyc = 8; break;
+    case 0xB7: ALU(6, A); cyc = 4; break;
+    case 0xB8: ALU(7, B); cyc = 4; break;
+    case 0xB9: ALU(7, C); cyc = 4; break;
+    case 0xBA: ALU(7, D); cyc = 4; break;
+    case 0xBB: ALU(7, E); cyc = 4; break;
+    case 0xBC: ALU(7, H); cyc = 4; break;
+    case 0xBD: ALU(7, L); cyc = 4; break;
+    case 0xBE: ALU(7, RD(rHL)); cyc = 8; break;
+    case 0xBF: ALU(7, A); cyc = 4; break;
+    case 0x00: { cyc = 4; break; }
+    case 0x01: SETBC(IMM16()); { cyc = 12; break; }
+    case 0x02: wr(g, rBC, A); { cyc = 8; break; }
+    case 0x03: SETBC(rBC + 1); { cyc = 8; break; }
+    case 0x04: B = INC8(B); { cyc = 4; break; }
+    case 0x05: B = DEC8(B); { cyc = 4; break; }
+    case 0x06: B = IMM8(); { cyc = 8; break; }
+    case 0x07: v = A >> 7; A = (uint8_t)((A << 1) | v); F = v ? FC : 0; { cyc = 4; break; }
+    case 0x08: t = IMM16(); wr(g, t, SP & 0xFF); wr(g, (uint16_t)(t + 1), SP >> 8); { cyc = 20; break; }
+    case 0x09: ADDHL(rBC); { cyc = 8; break; }
+    case 0x0A: A = rd(g, rBC); { cyc = 8; break; }
+    case 0x0B: SETBC(rBC - 1); { cyc = 8; break; }
+    case 0x0C: C = INC8(C); { cyc = 4; break; }
+    case 0x0D: C = DEC8(C); { cyc = 4; break; }
+    case 0x0E: C = IMM8(); { cyc = 8; break; }
+    case 0x0F: v = A & 1; A = (uint8_t)((A >> 1) | (v << 7)); F = v ? FC : 0; { cyc = 4; break; }
+
+    case 0x10: /* STOP */
+        PC++;
+        if (g->cgb && (g->io[0x4D] & 1)) {
+            g->double_speed = !g->double_speed;
+            g->io[0x4D] &= ~1;
+            g->div = 0;
+        }
+        { cyc = 4; break; }
+    case 0x11: SETDE(IMM16()); { cyc = 12; break; }
+    case 0x12: wr(g, rDE, A); { cyc = 8; break; }
+    case 0x13: SETDE(rDE + 1); { cyc = 8; break; }
+    case 0x14: D = INC8(D); { cyc = 4; break; }
+    case 0x15: D = DEC8(D); { cyc = 4; break; }
+    case 0x16: D = IMM8(); { cyc = 8; break; }
+    case 0x17: v = A >> 7; A = (uint8_t)((A << 1) | ((F & FC) ? 1 : 0)); F = v ? FC : 0; { cyc = 4; break; }
+    case 0x18: v = IMM8(); PC = (uint16_t)(PC + (int8_t)v); { cyc = 12; break; }
+    case 0x19: ADDHL(rDE); { cyc = 8; break; }
+    case 0x1A: A = rd(g, rDE); { cyc = 8; break; }
+    case 0x1B: SETDE(rDE - 1); { cyc = 8; break; }
+    case 0x1C: E = INC8(E); { cyc = 4; break; }
+    case 0x1D: E = DEC8(E); { cyc = 4; break; }
+    case 0x1E: E = IMM8(); { cyc = 8; break; }
+    case 0x1F: v = A & 1; A = (uint8_t)((A >> 1) | ((F & FC) ? 0x80 : 0)); F = v ? FC : 0; { cyc = 4; break; }
+
+    case 0x20: v = IMM8(); if (!(F & FZ)) { PC = (uint16_t)(PC + (int8_t)v); { cyc = 12; break; } } { cyc = 8; break; }
+    case 0x21: SETHL(IMM16()); { cyc = 12; break; }
+    case 0x22: wr(g, rHL, A); SETHL(rHL + 1); { cyc = 8; break; }
+    case 0x23: SETHL(rHL + 1); { cyc = 8; break; }
+    case 0x24: H = INC8(H); { cyc = 4; break; }
+    case 0x25: H = DEC8(H); { cyc = 4; break; }
+    case 0x26: H = IMM8(); { cyc = 8; break; }
+    case 0x27: {
+        int a = A;
+        if (!(F & FN)) {
+            if ((F & FC) || a > 0x99) { a += 0x60; F |= FC; }
+            if ((F & FH) || (a & 0x0F) > 0x09) a += 0x06;
+        } else {
+            if (F & FC) a -= 0x60;
+            if (F & FH) a -= 0x06;
+        }
+        A = (uint8_t)a;
+        F = (F & (FN | FC)) | (A ? 0 : FZ);
+        { cyc = 4; break; }
+    }
+    case 0x28: v = IMM8(); if (F & FZ) { PC = (uint16_t)(PC + (int8_t)v); { cyc = 12; break; } } { cyc = 8; break; }
+    case 0x29: ADDHL(rHL); { cyc = 8; break; }
+    case 0x2A: A = rd(g, rHL); SETHL(rHL + 1); { cyc = 8; break; }
+    case 0x2B: SETHL(rHL - 1); { cyc = 8; break; }
+    case 0x2C: L = INC8(L); { cyc = 4; break; }
+    case 0x2D: L = DEC8(L); { cyc = 4; break; }
+    case 0x2E: L = IMM8(); { cyc = 8; break; }
+    case 0x2F: A = ~A; F |= FN | FH; { cyc = 4; break; }
+
+    case 0x30: v = IMM8(); if (!(F & FC)) { PC = (uint16_t)(PC + (int8_t)v); { cyc = 12; break; } } { cyc = 8; break; }
+    case 0x31: SP = IMM16(); { cyc = 12; break; }
+    case 0x32: wr(g, rHL, A); SETHL(rHL - 1); { cyc = 8; break; }
+    case 0x33: SP++; { cyc = 8; break; }
+    case 0x34: wr(g, rHL, INC8(rd(g, rHL))); { cyc = 12; break; }
+    case 0x35: wr(g, rHL, DEC8(rd(g, rHL))); { cyc = 12; break; }
+    case 0x36: wr(g, rHL, IMM8()); { cyc = 12; break; }
+    case 0x37: F = (F & FZ) | FC; { cyc = 4; break; }
+    case 0x38: v = IMM8(); if (F & FC) { PC = (uint16_t)(PC + (int8_t)v); { cyc = 12; break; } } { cyc = 8; break; }
+    case 0x39: ADDHL(SP); { cyc = 8; break; }
+    case 0x3A: A = rd(g, rHL); SETHL(rHL - 1); { cyc = 8; break; }
+    case 0x3B: SP--; { cyc = 8; break; }
+    case 0x3C: A = INC8(A); { cyc = 4; break; }
+    case 0x3D: A = DEC8(A); { cyc = 4; break; }
+    case 0x3E: A = IMM8(); { cyc = 8; break; }
+    case 0x3F: F = (F & (FZ | FC)) ^ FC; { cyc = 4; break; }
+
+    case 0xC0: if (!(F & FZ)) { PC = POP(); { cyc = 20; break; } } { cyc = 8; break; }
+    case 0xC1: SETBC(POP()); { cyc = 12; break; }
+    case 0xC2: t = IMM16(); if (!(F & FZ)) { PC = t; { cyc = 16; break; } } { cyc = 12; break; }
+    case 0xC3: PC = IMM16(); { cyc = 16; break; }
+    case 0xC4: t = IMM16(); if (!(F & FZ)) { PUSH(PC); PC = t; { cyc = 24; break; } } { cyc = 12; break; }
+    case 0xC5: PUSH(rBC); { cyc = 16; break; }
+    case 0xC6: ALU(0, IMM8()); { cyc = 8; break; }
+    case 0xC8: if (F & FZ) { PC = POP(); { cyc = 20; break; } } { cyc = 8; break; }
+    case 0xC9: PC = POP(); { cyc = 16; break; }
+    case 0xCA: t = IMM16(); if (F & FZ) { PC = t; { cyc = 16; break; } } { cyc = 12; break; }
+    case 0xCB: { /* compact: CB ops are rare, keep the I-cache footprint small */
+        uint8_t cbop = IMM8();
+        int r = cbop & 7, bit = (cbop >> 3) & 7;
+        uint8_t x = 0;
+        switch (r) {
+        case 0: x = B; break;
+        case 1: x = C; break;
+        case 2: x = D; break;
+        case 3: x = E; break;
+        case 4: x = H; break;
+        case 5: x = L; break;
+        case 6: x = RD(rHL); break;
+        case 7: x = A; break;
+        }
+        cyc = r == 6 ? 16 : 8;
+        switch (cbop >> 6) {
+        case 0:
+            switch (bit) {
+            case 0: CB_RLC(x); break;  case 1: CB_RRC(x); break;
+            case 2: CB_RL(x); break;   case 3: CB_RR(x); break;
+            case 4: CB_SLA(x); break;  case 5: CB_SRA(x); break;
+            case 6: CB_SWAP(x); break; default: CB_SRL(x); break;
+            }
+            break;
+        case 1:
+            CB_BIT(bit, x);
+            if (r == 6) cyc = 12;
+            goto cb_done;
+        case 2: x &= (uint8_t)~(1 << bit); break;
+        default: x |= (uint8_t)(1 << bit); break;
+        }
+        switch (r) {
+        case 0: B = x; break;
+        case 1: C = x; break;
+        case 2: D = x; break;
+        case 3: E = x; break;
+        case 4: H = x; break;
+        case 5: L = x; break;
+        case 6: WR(rHL, x); break;
+        case 7: A = x; break;
+        }
+    cb_done:
+        break;
+    }
+    case 0xCC: t = IMM16(); if (F & FZ) { PUSH(PC); PC = t; { cyc = 24; break; } } { cyc = 12; break; }
+    case 0xCD: t = IMM16(); PUSH(PC); PC = t; { cyc = 24; break; }
+    case 0xCE: ALU(1, IMM8()); { cyc = 8; break; }
+
+    case 0xD0: if (!(F & FC)) { PC = POP(); { cyc = 20; break; } } { cyc = 8; break; }
+    case 0xD1: SETDE(POP()); { cyc = 12; break; }
+    case 0xD2: t = IMM16(); if (!(F & FC)) { PC = t; { cyc = 16; break; } } { cyc = 12; break; }
+    case 0xD4: t = IMM16(); if (!(F & FC)) { PUSH(PC); PC = t; { cyc = 24; break; } } { cyc = 12; break; }
+    case 0xD5: PUSH(rDE); { cyc = 16; break; }
+    case 0xD6: ALU(2, IMM8()); { cyc = 8; break; }
+    case 0xD8: if (F & FC) { PC = POP(); { cyc = 20; break; } } { cyc = 8; break; }
+    case 0xD9: PC = POP(); g->ime = true; { cyc = 16; break; }
+    case 0xDA: t = IMM16(); if (F & FC) { PC = t; { cyc = 16; break; } } { cyc = 12; break; }
+    case 0xDC: t = IMM16(); if (F & FC) { PUSH(PC); PC = t; { cyc = 24; break; } } { cyc = 12; break; }
+    case 0xDE: ALU(3, IMM8()); { cyc = 8; break; }
+
+    case 0xE0: wr(g, (uint16_t)(0xFF00 | IMM8()), A); { cyc = 12; break; }
+    case 0xE1: SETHL(POP()); { cyc = 12; break; }
+    case 0xE2: wr(g, (uint16_t)(0xFF00 | C), A); { cyc = 8; break; }
+    case 0xE5: PUSH(rHL); { cyc = 16; break; }
+    case 0xE6: ALU(4, IMM8()); { cyc = 8; break; }
+    case 0xE8: SP = SPE8(); { cyc = 16; break; }
+    case 0xE9: PC = rHL; { cyc = 4; break; }
+    case 0xEA: wr(g, IMM16(), A); { cyc = 16; break; }
+    case 0xEE: ALU(5, IMM8()); { cyc = 8; break; }
+
+    case 0xF0: A = rd(g, (uint16_t)(0xFF00 | IMM8())); { cyc = 12; break; }
+    case 0xF1: t = POP(); A = t >> 8; F = t & 0xF0; { cyc = 12; break; }
+    case 0xF2: A = rd(g, (uint16_t)(0xFF00 | C)); { cyc = 8; break; }
+    case 0xF3: g->ime = false; g->ime_pending = false; { cyc = 4; break; }
+    case 0xF5: PUSH((uint16_t)((A << 8) | F)); { cyc = 16; break; }
+    case 0xF6: ALU(6, IMM8()); { cyc = 8; break; }
+    case 0xF8: SETHL(SPE8()); { cyc = 12; break; }
+    case 0xF9: SP = rHL; { cyc = 8; break; }
+    case 0xFA: A = rd(g, IMM16()); { cyc = 16; break; }
+    case 0xFB: g->ime_pending = true; { cyc = 4; break; }
+    case 0xFE: ALU(7, IMM8()); { cyc = 8; break; }
+
+    case 0xC7: case 0xCF: case 0xD7: case 0xDF:
+    case 0xE7: case 0xEF: case 0xF7: case 0xFF:
+        PUSH(PC); PC = op & 0x38; { cyc = 16; break; }
+
+    default: /* illegal opcode: lock up like real hardware */
+        PC--;
+        g->halted = true;
+        g->ime = false;
+        { cyc = 4; break; }
+        }
+        g->pending += cyc;
+    }
+    g->a = A; g->f = F; g->b = B; g->c = C; g->d = D; g->e = E; g->h = H; g->l = L;
+    g->sp = SP; g->pc = PC;
+}
+
+/* ======================================================================
+ * Public API
+ * ==================================================================== */
+static void tick(gb_t *g, int cyc) {
+    timer_tick(g, cyc);
+    int dots = g->double_speed ? cyc >> 1 : cyc;
+    ppu_tick(g, dots);
+    g->apu_pending += (uint32_t)dots;
+    if (g->serial_timer > 0) {
+        g->serial_timer -= cyc;
+        if (g->serial_timer <= 0) {
+            g->serial_timer = 0;
+            g->io[1] = 0xFF;
+            g->io[2] &= 0x7F;
+            IF |= 8;
+        }
+    }
+    if (g->has_rtc) {
+        g->rtc_cycles += (uint32_t)dots;
+        if (g->rtc_cycles >= GB_CLOCK) { g->rtc_cycles -= GB_CLOCK; rtc_second(g); }
+    }
+}
+
+/* CPU cycles until the next thing that can raise an interrupt or end a frame */
+static void schedule(gb_t *g) {
+    int32_t ev = ppu_dots_left(g);
+    if (g->double_speed) ev *= 2;
+    if (g->io[7] & 4) {
+        static const int sh[4] = {10, 4, 6, 8};
+        int s = sh[g->io[7] & 3];
+        uint32_t t = (((g->div >> s) + (256u - g->io[5])) << s) - g->div;
+        if ((int32_t)t < ev) ev = (int32_t)t;
+    }
+    if (g->serial_timer > 0 && g->serial_timer < ev) ev = g->serial_timer;
+    if (ev < 1) ev = 1;
+    g->next_event = ev;
+}
+
+/* bring timer/PPU/APU/serial up to the CPU's current time */
+static void gb_sync(gb_t *g) {
+    int32_t cyc = g->pending;
+    if (cyc <= 0) return;
+    g->pending = 0;
+    tick(g, cyc);
+    schedule(g);
+}
+
+void gb_run_frame(gb_t *g) {
+    if (g->keys & ~g->prev_keys) IF |= 0x10;
+    g->prev_keys = g->keys;
+
+    g->frame_done = false;
+    schedule(g);
+    uint32_t total = 0, limit = GB_CYCLES_PER_FRAME * 4;
+    while (!g->frame_done) {
+        cpu_run(g);
+        if (g->pending >= g->next_event) {
+            total += (uint32_t)g->pending;
+            gb_sync(g);
+            if (total > limit) break;
+        }
+    }
+    gb_sync(g);
+    apu_sync(g);
+}
+
+void gb_set_framebuffer(gb_t *g, uint16_t *fb, int stride) { g->fb = fb; g->fb_stride = stride; }
+
+void gb_set_audio(gb_t *g, uint32_t rate, int16_t *ring, uint32_t frames) {
+    g->sample_rate = rate;
+    g->abuf = ring;
+    g->abuf_len = frames;
+    g->abuf_w = g->abuf_r = 0;
+    audio_timing(g);
+}
+
+void gb_reset(gb_t *g) {
+    uint8_t *rom = g->rom, *sram = g->sram;
+    uint32_t rs = g->rom_size, ss = g->sram_size;
+    uint16_t *fb = g->fb; int st = g->fb_stride;
+    uint32_t rate = g->sample_rate, alen = g->abuf_len;
+    int16_t *abuf = g->abuf;
+    void (*scb)(gb_t *, uint8_t) = g->serial_cb;
+    uint8_t rtc[5]; memcpy(rtc, g->rtc, 5);
+
+    memset(g, 0, sizeof *g);
+    g->rom = rom; g->rom_size = rs; g->sram = sram; g->sram_size = ss;
+    g->fb = fb; g->fb_stride = st; g->serial_cb = scb;
+    g->sample_rate = rate; g->abuf = abuf; g->abuf_len = alen;
+    memcpy(g->rtc, rtc, 5);
+
+    g->rom_banks = rs / 0x4000;
+    if (g->rom_banks < 2) g->rom_banks = 2;
+    g->mbc = gb_header_mbc(rom);
+    g->has_battery = header_battery(rom[0x147]);
+    g->has_rtc = rom[0x147] == 0x0F || rom[0x147] == 0x10;
+    g->cgb = (rom[0x143] & 0x80) != 0;
+    g->rom_bank = 1;
+    g->wram_bank = 1;
+    g->hdma_len = -1;
+
+    if (g->cgb) {
+        g->a = 0x11; g->f = 0x80; g->b = 0x00; g->c = 0x00;
+        g->d = 0xFF; g->e = 0x56; g->h = 0x00; g->l = 0x0D;
+    } else {
+        g->a = 0x01; g->f = 0xB0; g->b = 0x00; g->c = 0x13;
+        g->d = 0x00; g->e = 0xD8; g->h = 0x01; g->l = 0x4D;
+    }
+    g->sp = 0xFFFE;
+    g->pc = 0x0100;
+    g->div = 0xABCC;
+
+    g->io[0x00] = 0x30;
+    g->io[0x0F] = 0x01;
+    g->io[0x40] = 0x91;
+    g->io[0x47] = 0xFC;
+    g->io[0x48] = 0xFF;
+    g->io[0x49] = 0xFF;
+    g->ppu_mode = 2;
+
+    g->apu_on = true;
+    g->fs_timer = 8192;
+    g->io[0x24] = 0x77;
+    g->io[0x25] = 0xF3;
+    g->io[0x26] = 0xF1;
+    for (int i = 0; i < 4; i++) g->ch[i].lfsr = 0x7FFF;
+
+    for (int i = 0; i < 64; i++) { g->bgpal[i] = 0xFF; g->objpal[i] = 0xFF; }
+    for (int i = 0; i < 32; i++) { g->bgcol[i] = cgb_color(g->bgpal, i); g->objcol[i] = cgb_color(g->objpal, i); }
+
+    g->dmg_pal[0] = gb_rgb(28, 31, 26);
+    g->dmg_pal[1] = gb_rgb(17, 24, 14);
+    g->dmg_pal[2] = gb_rgb(6, 13, 10);
+    g->dmg_pal[3] = gb_rgb(1, 3, 4);
+
+    init_tables();
+    audio_timing(g);
+    update_map(g);
+}
+
+int gb_init(gb_t *g, uint8_t *rom, uint32_t rom_size, uint8_t *sram, uint32_t sram_size) {
+    if (rom_size < 0x8000 || (rom_size & (rom_size - 1))) return -1;
+    if (sram_size & (sram_size - 1)) return -2;
+    memset(g, 0, sizeof *g);
+    g->rom = rom;
+    g->rom_size = rom_size;
+    g->sram = sram;
+    g->sram_size = sram ? sram_size : 0;
+    gb_reset(g);
+    return 0;
+}
