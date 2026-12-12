@@ -3,6 +3,8 @@
 Author: Claude
 Tester: Soy
 
+(who cares for Riemann, RSA-2048 or P?=NP, the really important stuff is to open up our obscure childchood accessoiries for our obscure gaming consoles - thats what AI was made for)
+
 **Version 0.314**
 
 An N64 ROM that reads a **real Game Boy or Game Boy Color cartridge** through the **Transfer Pak** and plays it on the Nintendo 64.
