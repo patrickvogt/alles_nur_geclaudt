@@ -2,125 +2,125 @@
 
 **Version 0.314**
 
-Ein N64-ROM, das ein **echtes Game-Boy- oder Game-Boy-Color-Modul** über das **Transfer Pak** ausliest und auf dem Nintendo 64 spielt.
+An N64 ROM that reads a **real Game Boy or Game Boy Color cartridge** through the **Transfer Pak** and plays it on the Nintendo 64.
 
-Das Transfer Pak war ursprünglich nur dafür gedacht, dass einzelne N64-Spiele (z. B. Pokémon Stadium) Daten von bestimmten Game-Boy-Spielen lesen. ANG nutzt es als Lesegerät für beliebige Module:
+The Transfer Pak was originally meant only to let a few N64 games (e.g. Pokémon Stadium) read data from certain Game Boy games. ANG uses it as a reader for any cartridge:
 
-1. ANG findet das Transfer Pak an einem der vier Controller-Anschlüsse und liest den Header des Moduls.
-2. Das komplette Spiel-ROM wird in den Arbeitsspeicher des N64 kopiert, ebenso der Spielstand (Batterie-RAM) und die Uhr (RTC) des Moduls.
-3. Ein in ANG eingebauter Game-Boy-/Game-Boy-Color-Emulator spielt das Spiel. Der Spielstand kann zurück auf das echte Modul geschrieben werden.
+1. ANG finds the Transfer Pak on one of the four controller ports and reads the cartridge header.
+2. The complete game ROM is copied into the N64's RAM, together with the save data (battery RAM) and the cartridge clock (RTC).
+3. A Game Boy / Game Boy Color emulator built into ANG plays the game. The save data can be written back to the real cartridge.
 
-## Funktionen
+## Features
 
-- Game Boy (DMG) und Game Boy Color, inklusive Double-Speed-Modus, VRAM-/WRAM-Bänken, HDMA und Farbpaletten
-- Modultypen: ROM-only, MBC1, MBC2, MBC3 (mit Uhr), MBC5
-- Ton: 4 Kanäle, 32 kHz Stereo
-- Spielstand zurück aufs Modul schreiben, mit Prüfung, ob noch dasselbe Modul steckt, und Kontrolle durch erneutes Lesen
-- 4 Farbpaletten für Game-Boy-Spiele, weicher oder scharfer Bildfilter, Turbo-Taste
-- Läuft auf NTSC- und PAL-Konsolen mit demselben ROM
+- Game Boy (DMG) and Game Boy Color, including double-speed mode, VRAM/WRAM banks, HDMA and color palettes
+- Cartridge types: ROM only, MBC1, MBC2, MBC3 (with clock), MBC5
+- Sound: 4 channels, 32 kHz stereo
+- Writes save data back to the cartridge, checking that the same cartridge is still inserted and verifying the result by reading it back
+- 4 color palettes for Game Boy games, smooth or sharp image filter, turbo button
+- Runs on NTSC and PAL consoles with the same ROM
 
-## Auf echter Hardware benutzen
+## Using it on real hardware
 
-**Benötigt:**
-- Nintendo 64 (NTSC oder PAL)
-- ein Flash-Modul für die N64, z. B. **EverDrive 64**, **SummerCart64** oder **64drive**
-- ein **Transfer Pak** und ein Original-Controller
-- ein Game-Boy- oder Game-Boy-Color-Modul
-- für Spiele über 2 MiB (z. B. größere GBC-Spiele) zusätzlich das **Expansion Pak**
+**You need:**
+- a Nintendo 64 (NTSC or PAL)
+- an N64 flash cartridge, e.g. **EverDrive 64**, **SummerCart64** or **64drive**
+- a **Transfer Pak** and an original controller
+- a Game Boy or Game Boy Color cartridge
+- for games larger than 2 MiB (e.g. bigger GBC games) also the **Expansion Pak**
 
-**Ablauf:**
-1. `alles_nur_geclaudt.z64` auf die SD-Karte des Flash-Moduls kopieren.
-2. Das Game-Boy-Modul ins Transfer Pak stecken und das Transfer Pak in einen Controller. Welcher Anschluss, ist egal; gesteuert wird mit Controller 1. Am besten alles **vor** dem Einschalten einstecken.
-3. N64 einschalten und ANG im Menü des Flash-Moduls starten.
-4. Das Hauptmenü zeigt, an welchem Anschluss das Transfer Pak gefunden wurde. **A** liest den Header (Spielname, Modultyp, Größe), **START** lädt das Spiel. Das Einlesen dauert je nach Größe einige Sekunden; das Modul dabei nicht bewegen.
-5. Eine Prüfsummen-Warnung deutet meist auf Kontaktprobleme beim Lesen hin: abbrechen, Modulkontakte reinigen, neu versuchen. Mit „Start anyway“ geht es trotzdem weiter.
+**Steps:**
+1. Copy `alles_nur_geclaudt.z64` to the SD card of the flash cartridge.
+2. Put the Game Boy cartridge into the Transfer Pak and the Transfer Pak into a controller. Any port works; the game is controlled with controller 1. Ideally plug everything in **before** switching the console on.
+3. Switch the N64 on and start ANG from the flash cartridge menu.
+4. The main menu shows which port the Transfer Pak was found on. **A** reads the header (game title, cartridge type, size), **START** loads the game. Reading takes a few seconds depending on the size; do not move the cartridge meanwhile.
+5. A checksum warning usually means the cartridge contacts were bad while reading: cancel, clean the contacts and try again. "Start anyway" continues regardless.
 
-**Wichtig:** Spielstände werden **nur** über den Menüpunkt **„Save to cartridge“** im Pausenmenü auf das Modul geschrieben. Vor dem Ausschalten speichern! Den ersten Test am besten mit einem Modul machen, dessen Spielstand nicht wichtig ist.
+**Important:** Save data is written to the cartridge **only** through **"Save to cartridge"** in the pause menu. Save before switching off! Do your first test with a cartridge whose save data you do not care about.
 
-### Tasten
+### Controls
 
-| N64                       | Game Boy           |
-|---------------------------|--------------------|
-| Steuerkreuz / Analogstick | Steuerkreuz        |
-| A / C-unten               | A                  |
-| B / C-links               | B                  |
-| START                     | START              |
-| Z / C-oben                | SELECT             |
-| L                         | Pausenmenü         |
-| R (halten)                | Turbo / Vorspulen  |
+| N64                    | Game Boy          |
+|------------------------|-------------------|
+| D-pad / analog stick   | D-pad             |
+| A / C-down             | A                 |
+| B / C-left             | B                 |
+| START                  | START             |
+| Z / C-up               | SELECT            |
+| L                      | Pause menu        |
+| R (hold)               | Turbo / fast-forward |
 
-Pausenmenü: Resume, Save to cartridge, Reset, Palette, Filter, Main menu.
+Pause menu: Resume, Save to cartridge, Reset, Palette, Filter, Main menu.
 
-### In einem Emulator testen
+### Testing in an emulator
 
-Getestet mit **ares** (ab v148). Dort unter *Nintendo 64 → Controller Port 1 → Pak → Transfer Pak* ein Game-Boy-ROM als Modul einstecken, und zwar **nachdem** das N64-ROM geladen wurde (beim Laden setzt ares das Pak zurück). Tasten unter *Settings → Input → Virtual Gamepads* belegen.
+Tested with **ares** (v148 or later). Under *Nintendo 64 → Controller Port 1 → Pak → Transfer Pak* insert a Game Boy ROM as the cartridge, **after** loading the N64 ROM (ares resets the pak when a ROM is loaded). Assign keys under *Settings → Input → Virtual Gamepads*.
 
-Project64 zeigt mit libdragon gebaute ROMs grundsätzlich nicht an und meldet nur „Unknown memory action“.
+Project64 does not display ROMs built with libdragon at all and only reports "Unknown memory action".
 
-## Bauen
+## Building
 
 ```sh
 ./build.sh
 ```
 
-Das erzeugt `alles_nur_geclaudt.z64`. Beim ersten Aufruf lädt das Skript automatisch:
-- die N64-GCC-Toolchain (fertig gebaute Version des libdragon-Projekts, ca. 100 MB)
-- **libdragon** in der getesteten Version (Commit in `build.sh` festgelegt), die anschließend gebaut wird
+This produces `alles_nur_geclaudt.z64`. On the first run the script automatically fetches:
+- the N64 GCC toolchain (prebuilt release from the libdragon project, about 100 MB)
+- **libdragon** at the tested version (commit pinned in `build.sh`), which is then built
 
-Nichts davon wird systemweit installiert, alles landet in `deps/`. Der erste Bau dauert einige Minuten, danach wenige Sekunden.
+Nothing is installed system-wide; everything goes into `deps/`. The first build takes a few minutes, later builds a few seconds.
 
-**Wo gebaut wird:**
-- **Windows / macOS:** mit **Docker** (Docker Desktop muss laufen). Unter Windows `build.sh` in Git Bash oder WSL starten. Die Abhängigkeiten liegen dann im Docker-Volume `ang-deps`.
-- **Linux (x86_64):** direkt, wenn `git curl make gcc tar libpng-dev` installiert sind, sonst ebenfalls über Docker.
-- Mit `--docker` oder `--local` lässt sich die Wahl erzwingen. Ist `N64_INST` auf eine vorhandene libdragon-Installation gesetzt, wird diese benutzt.
+**Where it builds:**
+- **Windows / macOS:** with **Docker** (Docker Desktop must be running). On Windows run `build.sh` from Git Bash or WSL. The dependencies are then kept in the Docker volume `ang-deps`.
+- **Linux (x86_64):** directly, if `git curl make gcc tar libpng-dev` are installed; otherwise also via Docker.
+- `--docker` or `--local` forces the choice. If `N64_INST` points to an existing libdragon installation, that one is used.
 
-**Weitere Befehle:**
+**Other commands:**
 
-| Befehl                  | Wirkung |
-|-------------------------|---------|
-| `./build.sh native`     | PC-Testprogramm für den Emulatorkern bauen (`build/native/ang_native <rom.gb> [frames] [out.ppm]`), braucht nur einen C-Compiler |
-| `./build.sh sim`        | VR4300-Leistungssimulator bauen (siehe unten) |
-| `./build.sh deps`       | nur Toolchain und libdragon holen |
-| `./build.sh clean`      | Build-Ausgabe löschen |
-| `./build.sh distclean`  | zusätzlich die heruntergeladenen Abhängigkeiten löschen |
+| Command                 | Effect |
+|-------------------------|--------|
+| `./build.sh native`     | build the PC test program for the emulator core (`build/native/ang_native <rom.gb> [frames] [out.ppm]`); needs only a C compiler |
+| `./build.sh sim`        | build the VR4300 performance simulator (see below) |
+| `./build.sh deps`       | only fetch the toolchain and libdragon |
+| `./build.sh clean`      | remove the build output |
+| `./build.sh distclean`  | also remove the downloaded dependencies |
 
-Umgebungsvariablen: `N64_INST`, `DEPS_DIR`, `LIBDRAGON_REF` (andere libdragon-Version), `JOBS`.
+Environment variables: `N64_INST`, `DEPS_DIR`, `LIBDRAGON_REF` (a different libdragon version), `JOBS`.
 
-## Projektaufbau
+## Project layout
 
 ```
-src/main.c       Menüs, Transfer-Pak-Erkennung, Bild/Ton-Ausgabe, Bildrate
-src/cart.c/.h    Lesen und Schreiben des Moduls über das Transfer Pak (ROM, RAM, RTC)
-src/gb.c/.h      Game-Boy-/GBC-Emulator (CPU, Grafik, Ton, Timer, MBCs)
-test/native.c    PC-Testprogramm für den Emulatorkern (z. B. mit den Blargg-Test-ROMs)
-sim/             VR4300-Simulator zur Abschätzung der Geschwindigkeit auf der N64
-docker/          Build-Umgebung (nur Systempakete)
-build.sh         Build-Skript
+src/main.c       menus, Transfer Pak detection, video/audio output, frame pacing
+src/cart.c/.h    reading and writing the cartridge through the Transfer Pak (ROM, RAM, RTC)
+src/gb.c/.h      Game Boy / GBC emulator (CPU, graphics, sound, timers, MBCs)
+test/native.c    PC test program for the emulator core (e.g. with the Blargg test ROMs)
+sim/             VR4300 simulator to estimate the speed on the N64
+docker/          build environment (system packages only)
+build.sh         build script
 ```
 
-## Geschwindigkeit
+## Performance
 
-Der N64-Prozessor (93,75 MHz) ist für einen Game-Boy-Emulator knapp. Der Emulatorkern ist deshalb auf die Caches der N64 hin optimiert. `sim/` enthält einen Simulator des VR4300 (Befehls- und Datencache, Pipeline-Stalls), der den mit dem N64-Compiler übersetzten Emulatorkern ausführt. Geschätzt, bei mittlerer Annahme für die Speicherlatenz:
+The N64 CPU (93.75 MHz) is tight for a Game Boy emulator, so the emulator core is optimized for the N64's caches. `sim/` contains a simulator of the VR4300 (instruction and data cache, pipeline stalls) that runs the emulator core compiled with the N64 compiler. Estimates with a medium assumption for memory latency:
 
-| Szenario                                     | Spieltempo | angezeigte Bilder/s |
-|----------------------------------------------|-----------:|--------------------:|
-| Spiel, CPU 30 % ausgelastet, einfache Grafik | 100 %      | 60                  |
-| Spiel, CPU 50 %, viel Grafik                 | 100 %      | ~50                 |
-| GBC-Spiel, CPU 50 %, viel Grafik             | 100 %      | ~39                 |
-| CPU-Dauerlast (Testprogramm)                 | 100 %      | ~24                 |
-| GBC Double Speed, CPU 50 %                   | ~95 %      | ~14                 |
+| Scenario                                  | Game speed | Displayed frames/s |
+|-------------------------------------------|-----------:|-------------------:|
+| Game, CPU 30 % busy, simple graphics      | 100 %      | 60                 |
+| Game, CPU 50 %, heavy graphics            | 100 %      | ~50                |
+| GBC game, CPU 50 %, heavy graphics        | 100 %      | ~39                |
+| Constant CPU load (test program)          | 100 %      | ~24                |
+| GBC double speed, CPU 50 %                | ~95 %      | ~14                |
 
-Wird es knapp, lässt ANG die Darstellung einzelner Bilder aus; Spiellogik und Ton laufen in Originalgeschwindigkeit weiter. Auf PAL-Fernsehern (50 Hz) fällt dadurch ohnehin etwa jedes sechste Bild weg.
+When time gets short, ANG skips drawing single frames; game logic and sound keep running at the original speed. On PAL TVs (50 Hz) about every sixth frame is dropped anyway.
 
-Messen (unter Linux oder in Docker, braucht Node.js):
+To measure (on Linux or in Docker, needs Node.js):
 ```sh
 ./build.sh sim
 node sim/measure.js build/sim/vr4300sim build/sim/bench.bin cpu_instrs.gb
 ```
 
-## Grenzen
+## Limitations
 
-- Die Modul-Uhr (RTC) wird gelesen, aber nicht zurückgeschrieben.
-- Kein Link-Kabel, keine Kamera, kein Rumble oder Infrarot im Modul.
-- Timing auf Befehlsebene, nicht zyklengenau: Die allermeisten Spiele laufen, einzelne Demos und Grafikeffekte nicht.
-- Auf echter Hardware noch nicht getestet; getestet in ares und mit den Blargg-Test-ROMs (CPU-Befehle, Befehls-Timing, HALT-Fehler, Großteil der Tontests).
+- The cartridge clock (RTC) is read but not written back.
+- No link cable, camera, rumble or infrared in the cartridge.
+- Instruction-level timing, not cycle-accurate: the vast majority of games run, some demos and graphics effects do not.
+- Not yet tested on real hardware; tested in ares and with the Blargg test ROMs (CPU instructions, instruction timing, HALT bug, most of the sound tests).
