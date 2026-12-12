@@ -1,5 +1,8 @@
 # ANG – Alles nur geclaudt
 
+Author: Claude
+Tester: Soy
+
 **Version 0.314**
 
 An N64 ROM that reads a **real Game Boy or Game Boy Color cartridge** through the **Transfer Pak** and plays it on the Nintendo 64.
