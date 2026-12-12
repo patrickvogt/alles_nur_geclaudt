@@ -123,4 +123,4 @@ node sim/measure.js build/sim/vr4300sim build/sim/bench.bin cpu_instrs.gb
 - The cartridge clock (RTC) is read but not written back.
 - No link cable, camera, rumble or infrared in the cartridge.
 - Instruction-level timing, not cycle-accurate: the vast majority of games run, some demos and graphics effects do not.
-- Not yet tested on real hardware; tested in ares and with the Blargg test ROMs (CPU instructions, instruction timing, HALT bug, most of the sound tests).
+- Use 'Save to cartridge' for battery RAM at your own risk!
