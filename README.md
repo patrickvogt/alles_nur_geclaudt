@@ -9,6 +9,8 @@ Tester: Soy
 
 An N64 ROM that reads a **real Game Boy or Game Boy Color cartridge** through the **Transfer Pak** and plays it on the Nintendo 64.
 
+Info: N64 seems to be too slow for GBC games (clock speed is doubled between GB/GBC) or more human tinkering would be necessary. Try to use --no-audio during build process to check if the game is even running without audio in GBC mode. GB/GBC combo cartridges therefore default to the GB mode, but you can force to start the cartridge in GBC mode.
+
 The Transfer Pak was originally meant only to let a few N64 games (e.g. Pokémon Stadium) read data from certain Game Boy games. ANG uses it as a reader for any cartridge:
 
 1. ANG finds the Transfer Pak on one of the four controller ports and reads the cartridge header.
