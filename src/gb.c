@@ -10,8 +10,13 @@
  * (16 KiB) and D-cache (8 KiB) size fixes the cache index of every function
  * and of the opcode jump table, independent of the rest of the program. */
 #if defined(N64)
-__asm__(".pushsection .text\n.balign 16384\n.popsection\n"
+__asm__(".pushsection .text\n.balign 16384\ngb_text_start:\n.popsection\n"
         ".pushsection .rodata\n.balign 8192\n.popsection");
+/* moves the code that follows to I-cache offset pos_ (only for code at the
+ * end of the file: everything after it moves too) */
+#define TEXT_AT(pos_) __asm__(".pushsection .text\n.skip ((" #pos_ ") - ((. - gb_text_start) & 16383)) & 16383\n.popsection")
+#else
+#define TEXT_AT(pos_)
 #endif
 
 #define FZ 0x80
@@ -34,6 +39,7 @@ static void stat_update(gb_t *g);
 static void gb_sync(gb_t *g);
 static void schedule(gb_t *g);
 static void cgb_pair_update(gb_t *g, int pal);
+static void bgpal_flush(gb_t *g);
 
 /* ======================================================================
  * Cartridge header
@@ -362,8 +368,9 @@ static void io_write_(gb_t *g, uint8_t r, uint8_t v) {
         if (g->cgb) {
             int i = g->io[0x68] & 0x3F;
             g->bgpal[i] = v;
-            g->bgcol[i >> 1] = cgb_color(g->bgpal, i >> 1);
-            cgb_pair_update(g, i >> 3);
+            /* games rewrite palettes many times per frame: the colours are
+             * only computed when the next line is drawn */
+            g->bgpal_dirty |= (uint8_t)(1 << (i >> 3));
             if (g->io[0x68] & 0x80) g->io[0x68] = 0x80 | ((i + 1) & 0x3F);
         }
         return;
@@ -684,6 +691,7 @@ static void render_line(gb_t *g) {
     }
     uint16_t *out = g->fb + ly * g->fb_stride;
     cache_create_row(out);
+    if (g->bgpal_dirty) bgpal_flush(g);
 
     /* sprite selection first: BG priority info is only needed with sprites */
     int idx[10] UNINIT, n = 0;
@@ -1227,7 +1235,10 @@ static __attribute__((noinline)) int fetch_miss(gb_t *g, uint16_t a) {
  * ROM are recognized, so the result can be cached per ROM page. */
 static struct { const uint8_t *page; uint16_t pc; uint8_t len, src; } idle_cache[8];
 
-static uint16_t idle_armed = 0xFFFF;   /* loop whose last pass ran without an interrupt */
+/* the loop whose last pass ran without an interrupt. It stays armed across
+ * calls of cpu_run: between them only the hardware runs, which does not
+ * write WRAM/HRAM (only a taken interrupt disarms it) */
+static uint16_t idle_armed = 0xFFFF;
 static uint16_t no_idle = 0xFFFF;      /* last jump target found not to be an idle loop */
 
 static int32_t idle_skip(gb_t *g, uint16_t tgt, uint16_t br, int32_t pend, uint16_t hl, uint16_t de, uint16_t bc);
@@ -1243,7 +1254,6 @@ static void cpu_run(gb_t *g) {
     int32_t pend = g->pending;
     bool chk = true;
     no_idle = 0xFFFF;
-    idle_armed = 0xFFFF;
     while (pend < g->next_event) {
         int cyc;
         uint8_t op;
@@ -1728,6 +1738,7 @@ void gb_reset(gb_t *g) {
     g->cgb = (rom[0x143] & 0x80) != 0;
     g->rom_bank = 1;
     g->wram_bank = 1;
+    idle_armed = 0xFFFF;
     g->hdma_len = -1;
 
     if (g->cgb) {
@@ -1786,6 +1797,9 @@ int gb_init(gb_t *g, uint8_t *rom, uint32_t rom_size, uint8_t *sram, uint32_t sr
 
 /* idle loop helpers (see idle_cache above); kept at the end of the file so
  * that they do not move the hot code's cache positions */
+/* The idle-loop helpers run hundreds of times per frame: they go where the
+ * I-cache is coldest in DKC and Happy Hippo (sim/vr4300sim.c profile) */
+TEXT_AT(8832);
 static bool idle_ram(uint16_t a) { return (a >= 0xC000 && a < 0xE000) || (a >= 0xFF80 && a != 0xFFFF); }
 
 /* cycles of one pass of the loop tgt..br (br = the branch back), 0 if not
@@ -1844,4 +1858,15 @@ static __attribute__((noinline)) int32_t idle_skip(gb_t *g, uint16_t tgt, uint16
     int32_t r = g->next_event - pend - 13;   /* passes must end before the event */
     if (r >= l) pend += r / l * l;
     return pend;
+}
+
+/* Brings the colours of the BG palettes written since the last drawn line
+ * up to date (see io_write_ 0x69). */
+static __attribute__((noinline)) void bgpal_flush(gb_t *g) {
+    for (int p = 0; p < 8; p++) {
+        if (!(g->bgpal_dirty & (1 << p))) continue;
+        for (int c = p * 4; c < p * 4 + 4; c++) g->bgcol[c] = cgb_color(g->bgpal, c);
+        cgb_pair_update(g, p);
+    }
+    g->bgpal_dirty = 0;
 }

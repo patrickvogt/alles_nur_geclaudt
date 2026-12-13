@@ -108,12 +108,13 @@ typedef struct gb {
     uint32_t lcd_off_clock;
     bool skip_render;
     bool vram_lazy;      /* lines are drawn late: VRAM writes check render_due */
+    uint8_t bgpal_dirty; /* CGB: BG palettes (bits) whose bgcol/bg_cpal2 are out of date */
     int32_t render_due;  /* CPU cycles after the last sync when the next line is drawn */
     uint16_t *fb;
     int fb_stride;       /* in pixels */
     uint16_t dmg_pal[4];
     uint32_t bg_pal2[16];  /* DMG: two pixels per 32-bit store (see draw_tiles_dmg) */
-    uint32_t bg_cpal2[8][16]; /* CGB: the same per BG palette, kept up to date on writes */
+    uint32_t bg_cpal2[8][16]; /* CGB: the same per BG palette (see bgpal_dirty) */
     /* tile row bytes -> 8 packed 2-bit pixels (normal / x-flipped); kept
      * here instead of as globals so that their cache position is fixed */
     uint16_t ilv[256], ilv_flip[256];
