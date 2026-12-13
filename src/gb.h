@@ -163,6 +163,10 @@ typedef struct gb {
 /* rom/sram buffers are owned by caller. sram may be NULL if size 0. */
 int  gb_init(gb_t *g, uint8_t *rom, uint32_t rom_size, uint8_t *sram, uint32_t sram_size);
 void gb_reset(gb_t *g);
+/* Run GBC games that also work on the original Game Boy (header byte 0x143
+ * = 0x80) as Game Boy games: no colours, but no double speed either. Takes
+ * effect at the next gb_init/gb_reset; GBC-only games (0xC0) ignore it. */
+void gb_set_dmg_mode(bool on);
 void gb_set_framebuffer(gb_t *g, uint16_t *fb, int stride_pixels);
 /* Built with GB_NO_AUDIO (./build.sh --no-audio) no samples are made:
  * the sound registers still behave, gb_audio_read returns nothing. */

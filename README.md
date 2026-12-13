@@ -22,6 +22,7 @@ The Transfer Pak was originally meant only to let a few N64 games (e.g. Pokémon
 - Sound: 4 channels, 32 kHz stereo
 - Writes save data back to the cartridge, checking that the same cartridge is still inserted and verifying the result by reading it back
 - 4 color palettes for Game Boy games, smooth or sharp image filter, turbo button
+- GBC games that also run on the original Game Boy can be played as Game Boy games: no colors, but faster (no double speed)
 - Runs on NTSC and PAL consoles with the same ROM
 
 ## Using it on real hardware
@@ -37,7 +38,7 @@ The Transfer Pak was originally meant only to let a few N64 games (e.g. Pokémon
 1. Copy `alles_nur_geclaudt.z64` to the SD card of the flash cartridge.
 2. Put the Game Boy cartridge into the Transfer Pak and the Transfer Pak into a controller. Any port works; the game is controlled with controller 1. Ideally plug everything in **before** switching the console on.
 3. Switch the N64 on and start ANG from the flash cartridge menu.
-4. The main menu shows which port the Transfer Pak was found on. **A** reads the header (game title, cartridge type, size), **START** loads the game. Reading takes a few seconds depending on the size; do not move the cartridge meanwhile.
+4. The main menu shows which port the Transfer Pak was found on. **A** reads the header (game title, cartridge type, size), **START** loads the game. For GBC games that also run on the original Game Boy, **left/right** chooses beforehand whether they run as Game Boy Color or as Game Boy game (faster, no colors). Reading takes a few seconds depending on the size; do not move the cartridge meanwhile.
 5. A checksum warning usually means the cartridge contacts were bad while reading: cancel, clean the contacts and try again. "Start anyway" continues regardless.
 
 **Important:** Save data is written to the cartridge **only** through **"Save to cartridge"** in the pause menu. Save before switching off! Do your first test with a cartridge whose save data you do not care about.
@@ -89,6 +90,7 @@ Nothing is installed system-wide; everything goes into `deps/`. The first build 
 | `./build.sh clean`      | remove the build output |
 | `./build.sh distclean`  | also remove the downloaded dependencies |
 | `./build.sh --no-audio` | build without any sound, as a speed reference: `alles_nur_geclaudt_noaudio.z64` (also works with `native` and `sim`) |
+| `./build.sh --audio-rate-low` | sound at 22050 instead of 32000 Hz: faster, slightly duller sound: `alles_nur_geclaudt_audiolow.z64` (also works with `sim`) |
 
 Environment variables: `N64_INST`, `DEPS_DIR`, `LIBDRAGON_REF` (a different libdragon version), `JOBS`.
 

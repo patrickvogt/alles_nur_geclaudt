@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # ANG - Alles nur geclaudt: build script
 #
-#   ./build.sh [command] [--docker | --local] [--no-audio]
+#   ./build.sh [command] [--docker | --local] [--no-audio | --audio-rate-low]
 #
 # commands:
 #   rom        (default) build alles_nur_geclaudt.z64
@@ -28,6 +28,8 @@
 #
 # --no-audio  build without any sound (no samples, no N64 audio output), as a
 #             speed reference. The ROM is then alles_nur_geclaudt_noaudio.z64.
+# --audio-rate-low  sound at 22050 instead of 32000 Hz: less work per frame,
+#             slightly duller sound. The ROM is then alles_nur_geclaudt_audiolow.z64.
 #
 # environment:
 #   N64_INST        use an existing toolchain/libdragon installation
@@ -56,6 +58,7 @@ for arg in "$@"; do
         --docker) mode="docker" ;;
         --local)  mode="local" ;;
         --no-audio) ANG_AUDIO=0 ;;
+        --audio-rate-low) ANG_AUDIO=low ;;
         rom|native|sim|deps|clean|distclean) cmd="$arg" ;;
         -h|--help) sed -n '2,36p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) echo "unknown argument: $arg (see ./build.sh --help)" >&2; exit 1 ;;
@@ -69,10 +72,10 @@ have() { command -v "$1" >/dev/null 2>&1; }
 # ---------------------------------------------------------------- simple commands
 case "$cmd" in
     clean)
-        rm -rf build alles_nur_geclaudt.z64 alles_nur_geclaudt_noaudio.z64
+        rm -rf build alles_nur_geclaudt.z64 alles_nur_geclaudt_noaudio.z64 alles_nur_geclaudt_audiolow.z64
         log "build output removed"; exit 0 ;;
     distclean)
-        rm -rf build alles_nur_geclaudt.z64 alles_nur_geclaudt_noaudio.z64 deps
+        rm -rf build alles_nur_geclaudt.z64 alles_nur_geclaudt_noaudio.z64 alles_nur_geclaudt_audiolow.z64 deps
         have docker && docker volume rm "$DOCKER_VOLUME" >/dev/null 2>&1 || true
         log "build output and dependencies removed"; exit 0 ;;
     native)
@@ -187,7 +190,11 @@ if [ "$(cat build/.ang-audio 2>/dev/null)" != "$ANG_AUDIO" ]; then
     rm -f build/*.o build/*.d
     mkdir -p build && echo "$ANG_AUDIO" > build/.ang-audio
 fi
-ROM_OUT=alles_nur_geclaudt.z64; [ "$ANG_AUDIO" = 0 ] && ROM_OUT=alles_nur_geclaudt_noaudio.z64
+case "$ANG_AUDIO" in
+    0)   ROM_OUT=alles_nur_geclaudt_noaudio.z64 ;;
+    low) ROM_OUT=alles_nur_geclaudt_audiolow.z64 ;;
+    *)   ROM_OUT=alles_nur_geclaudt.z64 ;;
+esac
 
 case "$cmd" in
     deps)
@@ -200,7 +207,8 @@ case "$cmd" in
     sim)
         log "building the VR4300 simulator and benchmark"
         make -j"$JOBS"   # builds build/gb.o with the ROM's flags: the benchmark runs it
-        OUT="$ROOT/build/sim" TC="$N64_INST/bin" sh sim/build.sh
+        bench_def=""; [ "$ANG_AUDIO" = low ] && bench_def="-DANG_AUDIO_RATE=22050"
+        OUT="$ROOT/build/sim" TC="$N64_INST/bin" BENCH_CFLAGS="$bench_def" sh sim/build.sh
         fix_owner build
         log "done: build/sim  (run: node sim/measure.js build/sim/vr4300sim build/sim/bench.bin <cpu_instrs.gb>)" ;;
 esac

@@ -18,6 +18,9 @@ void *memset(void *d, int c, size_t n);
 int memcmp(const void *a, const void *b, size_t n);
 
 #include "../src/gb.h"
+#ifndef ANG_AUDIO_RATE
+#define ANG_AUDIO_RATE 32000   /* as the ROM (src/main.c) */
+#endif
 
 struct params {
     uint32_t magic, mode, frames, romsize, rom_addr, out0, out1, out2;
@@ -92,9 +95,12 @@ void bench_main(void) {
     if (mode == 1 || mode == 2 || mode == 8 || mode == 9) {
         uint8_t *rom = (uint8_t *)(uintptr_t)params.rom_addr;
         uint32_t ss = gb_header_ram_size(rom);
+#ifdef BENCH_DMG_MODE   /* BENCH_CFLAGS=-DBENCH_DMG_MODE: 0x80 games as Game Boy games */
+        gb_set_dmg_mode(true);
+#endif
         gb_init(&g, rom, params.romsize, ss ? sram_buf : NULL, ss);
         gb_set_framebuffer(&g, mode == 1 ? NULL : fb, GB_W);
-        if (mode != 1) gb_set_audio(&g, 32000, ring, 4096);
+        if (mode != 1) gb_set_audio(&g, ANG_AUDIO_RATE, ring, 4096);
         g.skip_render = mode == 1 || mode == 9;
         for (int i = 0; i < (mode == 8 ? 60 : frames); i++) {
             run_on_stack(gb_run_frame, &g, ROM_STACK);
@@ -116,7 +122,7 @@ void bench_main(void) {
         }
     } else if (mode == 6) {
         stress_state(0, 0);
-        gb_set_audio(&g, 32000, ring, 4096);
+        gb_set_audio(&g, ANG_AUDIO_RATE, ring, 4096);
         static const uint8_t regs[][2] = {
             {0x26,0x80},{0x24,0x77},{0x25,0xFF},
             {0x10,0x00},{0x11,0x80},{0x12,0xF0},{0x13,0x00},{0x14,0x87},

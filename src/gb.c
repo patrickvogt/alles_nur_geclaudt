@@ -1251,6 +1251,7 @@ static struct { const uint8_t *page; uint16_t pc; uint8_t len, src; } idle_cache
  * calls of cpu_run: between them only the hardware runs, which does not
  * write WRAM/HRAM (only a taken interrupt disarms it) */
 static uint16_t idle_armed = 0xFFFF;
+static bool dmg_mode;   /* see gb_set_dmg_mode */
 static uint16_t no_idle = 0xFFFF;      /* last jump target found not to be an idle loop */
 
 static int32_t idle_skip(gb_t *g, uint16_t tgt, uint16_t br, int32_t pend, uint16_t hl, uint16_t de, uint16_t bc);
@@ -1750,7 +1751,8 @@ void gb_reset(gb_t *g) {
     g->mbc = gb_header_mbc(rom);
     g->has_battery = header_battery(rom[0x147]);
     g->has_rtc = rom[0x147] == 0x0F || rom[0x147] == 0x10;
-    g->cgb = (rom[0x143] & 0x80) != 0;
+    /* 0x80: GBC game that also runs on the Game Boy, 0xC0: GBC only */
+    g->cgb = (rom[0x143] & 0x80) && !(dmg_mode && rom[0x143] != 0xC0);
     g->rom_bank = 1;
     g->wram_bank = 1;
     idle_armed = 0xFFFF;
@@ -1894,3 +1896,5 @@ static __attribute__((noinline)) void bgpal_flush(gb_t *g) {
     }
     g->bgpal_dirty = 0;
 }
+
+void gb_set_dmg_mode(bool on) { dmg_mode = on; }

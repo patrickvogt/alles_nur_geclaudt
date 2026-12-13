@@ -6,11 +6,16 @@ SOURCE_DIR = src
 include $(N64_INST)/include/n64.mk
 
 N64_CFLAGS += -O2 -Wno-error
-# ANG_AUDIO=0 (./build.sh --no-audio): no sound at all, for speed comparisons
+# ANG_AUDIO=0 (./build.sh --no-audio): no sound at all, for speed comparisons;
+# ANG_AUDIO=low (./build.sh --audio-rate-low): 22050 instead of 32000 Hz, faster
 ROM = alles_nur_geclaudt
 ifeq ($(ANG_AUDIO),0)
 N64_CFLAGS += -DGB_NO_AUDIO
 ROM = alles_nur_geclaudt_noaudio
+endif
+ifeq ($(ANG_AUDIO),low)
+N64_CFLAGS += -DANG_AUDIO_RATE=22050
+ROM = alles_nur_geclaudt_audiolow
 endif
 
 all: $(ROM).z64
@@ -26,7 +31,7 @@ $(ROM).z64: N64_ROM_TITLE = "ALLES NUR GECLAUDT"
 $(BUILD_DIR)/$(ROM).elf: $(OBJS)
 
 clean:
-	rm -rf $(BUILD_DIR) alles_nur_geclaudt.z64 alles_nur_geclaudt_noaudio.z64
+	rm -rf $(BUILD_DIR) alles_nur_geclaudt.z64 alles_nur_geclaudt_noaudio.z64 alles_nur_geclaudt_audiolow.z64
 
 -include $(wildcard $(BUILD_DIR)/*.d)
 
