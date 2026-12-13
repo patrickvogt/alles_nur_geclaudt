@@ -3,7 +3,7 @@
 Author: Claude
 Tester: Soy
 
-(who cares for Riemann, RSA-2048 or P?=NP, the really important stuff is to open up our obscure childchood accessoiries for our obscure gaming consoles - thats what AI was made for)
+(who cares for Riemann, RSA-2048 or P?=NP, the really important stuff is to unlock our obscure childchood accessoiries for our obscure gaming consoles - thats what AI was made for)
 
 **Version 0.314**
 
@@ -30,7 +30,7 @@ The Transfer Pak was originally meant only to let a few N64 games (e.g. Pokémon
 - a Nintendo 64 (NTSC or PAL)
 - an N64 flash cartridge, e.g. **EverDrive 64**, **SummerCart64** or **64drive**
 - a **Transfer Pak** and an original controller
-- a Game Boy or Game Boy Color cartridge
+- a Game Boy or Game Boy Color cartridge (EverDrive GB and other menu-based flash cards don't work)
 - for games larger than 2 MiB (e.g. bigger GBC games) also the **Expansion Pak**
 
 **Steps:**
@@ -113,11 +113,13 @@ The N64 CPU (93.75 MHz) is tight for a Game Boy emulator, so the emulator core i
 | Game, CPU 50 %, heavy graphics            | 100 %      | 60                 |
 | GBC game, CPU 50 %, heavy graphics        | 100 %      | 60                 |
 | Constant CPU load (test program)          | 100 %      | 60                 |
-| GBC double speed, CPU 50 %                | 100 %      | ~35                |
+| GBC double speed, CPU 50 %                | 100 %      | ~41                |
 
 When time gets short, ANG skips drawing single frames; game logic and sound keep running at the original speed. On PAL TVs (50 Hz) about every sixth frame is dropped anyway.
 
 The emulator only stops the CPU emulation for graphics events that a game can notice right away (interrupts, VBlank, HDMA). Lines are drawn late, in batches: everything a line depends on brings the graphics up to date before it changes (IO registers, and VRAM/OAM writes once a line is due). This keeps the interpreter and the renderer from evicting each other from the instruction cache, and makes skipped frames much cheaper.
+
+Many games wait for the next frame in a short loop that polls a flag in RAM (`ldh a,[flag] / cp 1 / jr nz`). ANG recognizes such loops and skips their passes up to the next event that could change the flag, with exactly the same timing. In Donkey Kong Country (GBC, double speed) this was about 70 % of all executed instructions on the title screen.
 
 The caches of the N64 are direct mapped: which code and data evict each other depends only on their addresses (modulo 16 KiB for instructions, 8 KiB for data). So ANG fixes these positions instead of leaving them to chance: the emulator's code and tables are aligned to the cache sizes, and the emulator state sits at a fixed offset (`GB_OFFSET` in `src/gb.h`) that was chosen by trying all positions in the simulator. The cache behaviour is then the same in every build, and the same in the simulator as on the console.
 
@@ -134,3 +136,12 @@ sh sim/placement.sh cpu_instrs.gb      # try all positions for the emulator stat
 - No link cable, camera, rumble or infrared in the cartridge.
 - Instruction-level timing, not cycle-accurate: the vast majority of games run, some demos and graphics effects do not.
 - Use 'Save to cartridge' for battery RAM at your own risk!
+- only tested in the emulator 'ares'. Couldn't find my N64/TransferPak yet.
+
+## History (a.k.a. standing on the shoulders of giants)
+-Super GB Booster and similar devices were released back in the day to play GB games (without) audio on the N64.
+-TransferBoy (https://github.com/joeldipops/TransferBoy) tries to achieve the same goal. I didn't test it - the README mentions a performance of ~10 fps. Seems to be abandoned for the time.
+-According to a German YTer (https://www.youtube.com/watch?v=2vGGkFmnuow) there is a (rom) patch for PS on the N64 to allow all GB(C) games to be loaded (and played) within its emulator and 18 of 25 games worked in his initial test. Unfortunately nearly all of the GBC games and Wario Blast was not working (maybe SGB features?) - this game seems to work with this repo. Maybe he didn't use the RAM expansion.
+-So the idea to 'unlock' the full potential of the TransferPak was definitely not new.
+
+If you can make it better fork or copy it, I will need the time to find my hardware and test it, will probably take some time until I can fix any bugs which occur on real hardware.

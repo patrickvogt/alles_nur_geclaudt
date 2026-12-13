@@ -116,7 +116,9 @@ static void draw_title(surface_t *s) {
 }
 
 static void progress_cb(uint32_t done, uint32_t total) {
-    surface_t *s = display_get();
+    /* never wait for the screen: that would stall the transfer */
+    surface_t *s = display_try_get();
+    if (!s) return;
     draw_title(s);
     char buf[64];
     snprintf(buf, sizeof buf, "Reading \"%s\" ...", cart.title);
@@ -323,9 +325,13 @@ static uint16_t *last_frame;
 static int last_stride;
 
 static void feed_audio(void) {
+    int len = audio_get_buffer_length();
     while (audio_can_write()) {
+        /* Wait for a whole buffer of samples while the AI still has some
+         * queued: padding a short buffer would put a gap into the sound. Pad
+         * only when the AI is about to run dry (emulation fell behind). */
+        if (gb_audio_available(&gb) < (uint32_t)len && audio_get_queued_buffers() > 2) break;
         short *buf = audio_write_begin();
-        int len = audio_get_buffer_length();
         uint32_t n = gb_audio_read(&gb, buf, (uint32_t)len);
         short l = n ? buf[(n - 1) * 2] : 0, r = n ? buf[(n - 1) * 2 + 1] : 0;
         for (int i = (int)n; i < len; i++) { buf[i * 2] = l; buf[i * 2 + 1] = r; }

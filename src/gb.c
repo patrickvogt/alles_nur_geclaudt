@@ -1189,6 +1189,28 @@ uint32_t gb_audio_read(gb_t *g, int16_t *dst, uint32_t frames) {
 #define CB_SWAP(x) do { uint8_t v_ = (x); CB_SET(x, (v_ >> 4) | (v_ << 4), 0); } while (0)
 #define CB_SRL(x)  do { uint8_t v_ = (x); CB_SET(x, v_ >> 1, v_ & 1); } while (0)
 #define CB_BIT(b, v) do { F = (uint8_t)((F & FC) | FH | (((v) & (1 << (b))) ? 0 : FZ)); } while (0)
+/* taken relative jump; a short jump back may close an idle loop (see idle_len) */
+#define JR_TAKEN() do { int8_t d_ = (int8_t)v; \
+    uint16_t t_ = (uint16_t)(PC + d_); \
+    if (__builtin_expect(d_ < 0 && d_ >= -16 && t_ != no_idle, 0)) { \
+        int32_t np_ = idle_skip(g, t_, (uint16_t)(PC - 2), pend); \
+        if (np_ < 0) no_idle = t_; else pend = np_; } \
+    PC = t_; } while (0)
+
+/* Idle loops. Games often wait for an interrupt by polling a flag:
+ *     wait: ldh a,[flag] / cp 1 / jr nz,wait
+ * Such a loop only reads WRAM/HRAM into A, tests A and branches back. Until
+ * the next scheduled event nothing can change that memory (only an interrupt
+ * handler can, and interrupts come from events), and every pass ends in the
+ * same state as the one before. So when the branch back is taken, the whole
+ * passes that end before the next event are counted instead of run, and the
+ * last one runs normally: the timing stays exactly the same. Only loops in
+ * ROM are recognized, so the result can be cached per ROM page. */
+static struct { const uint8_t *page; uint16_t pc; uint16_t len; } idle_cache[8];
+
+static uint16_t idle_armed = 0xFFFF;   /* loop whose last pass ran without an interrupt */
+
+static int32_t idle_skip(gb_t *g, uint16_t tgt, uint16_t br, int32_t pend);
 
 /* Runs instructions until the next scheduled event (or end of frame).
  * The cycle counter lives in a register. Interrupts, HALT,
@@ -1200,6 +1222,8 @@ static void cpu_run(gb_t *g) {
     uint16_t SP = g->sp, PC = g->pc;
     int32_t pend = g->pending;
     bool chk = true;
+    uint16_t no_idle = 0xFFFF;   /* last jump target found not to be an idle loop */
+    idle_armed = 0xFFFF;
     while (pend < g->next_event) {
         int cyc;
         uint8_t op;
@@ -1212,6 +1236,7 @@ static void cpu_run(gb_t *g) {
                     int i = 0;
                     while (!(irq & (1 << i))) i++;
                     IF &= ~(1 << i);
+                    idle_armed = 0xFFFF;
                     g->ime = false;
                     g->ime_pending = false;
                     PUSH(PC);
@@ -1407,7 +1432,7 @@ static void cpu_run(gb_t *g) {
     case 0x15: D = DEC8(D); { cyc = 4; break; }
     case 0x16: D = IMM8(); { cyc = 8; break; }
     case 0x17: v = A >> 7; A = (uint8_t)((A << 1) | ((F & FC) ? 1 : 0)); F = v ? FC : 0; { cyc = 4; break; }
-    case 0x18: v = IMM8(); PC = (uint16_t)(PC + (int8_t)v); { cyc = 12; break; }
+    case 0x18: v = IMM8(); goto jr;
     case 0x19: ADDHL(rDE); { cyc = 8; break; }
     case 0x1A: A = rd(g, rDE); { cyc = 8; break; }
     case 0x1B: SETDE(rDE - 1); { cyc = 8; break; }
@@ -1416,7 +1441,7 @@ static void cpu_run(gb_t *g) {
     case 0x1E: E = IMM8(); { cyc = 8; break; }
     case 0x1F: v = A & 1; A = (uint8_t)((A >> 1) | ((F & FC) ? 0x80 : 0)); F = v ? FC : 0; { cyc = 4; break; }
 
-    case 0x20: v = IMM8(); if (!(F & FZ)) { PC = (uint16_t)(PC + (int8_t)v); { cyc = 12; break; } } { cyc = 8; break; }
+    case 0x20: v = IMM8(); if (!(F & FZ)) goto jr; { cyc = 8; break; }
     case 0x21: SETHL(IMM16()); { cyc = 12; break; }
     case 0x22: wr(g, rHL, A); SETHL(rHL + 1); { cyc = 8; break; }
     case 0x23: SETHL(rHL + 1); { cyc = 8; break; }
@@ -1436,7 +1461,7 @@ static void cpu_run(gb_t *g) {
         F = (F & (FN | FC)) | (A ? 0 : FZ);
         { cyc = 4; break; }
     }
-    case 0x28: v = IMM8(); if (F & FZ) { PC = (uint16_t)(PC + (int8_t)v); { cyc = 12; break; } } { cyc = 8; break; }
+    case 0x28: v = IMM8(); if (F & FZ) goto jr; { cyc = 8; break; }
     case 0x29: ADDHL(rHL); { cyc = 8; break; }
     case 0x2A: A = rd(g, rHL); SETHL(rHL + 1); { cyc = 8; break; }
     case 0x2B: SETHL(rHL - 1); { cyc = 8; break; }
@@ -1445,7 +1470,7 @@ static void cpu_run(gb_t *g) {
     case 0x2E: L = IMM8(); { cyc = 8; break; }
     case 0x2F: A = ~A; F |= FN | FH; { cyc = 4; break; }
 
-    case 0x30: v = IMM8(); if (!(F & FC)) { PC = (uint16_t)(PC + (int8_t)v); { cyc = 12; break; } } { cyc = 8; break; }
+    case 0x30: v = IMM8(); if (!(F & FC)) goto jr; { cyc = 8; break; }
     case 0x31: SP = IMM16(); { cyc = 12; break; }
     case 0x32: wr(g, rHL, A); SETHL(rHL - 1); { cyc = 8; break; }
     case 0x33: SP++; { cyc = 8; break; }
@@ -1453,7 +1478,8 @@ static void cpu_run(gb_t *g) {
     case 0x35: wr(g, rHL, DEC8(rd(g, rHL))); { cyc = 12; break; }
     case 0x36: wr(g, rHL, IMM8()); { cyc = 12; break; }
     case 0x37: F = (F & FZ) | FC; { cyc = 4; break; }
-    case 0x38: v = IMM8(); if (F & FC) { PC = (uint16_t)(PC + (int8_t)v); { cyc = 12; break; } } { cyc = 8; break; }
+    case 0x38: v = IMM8(); if (F & FC) goto jr; { cyc = 8; break; }
+    jr: JR_TAKEN(); { cyc = 12; break; }   /* all taken relative jumps */
     case 0x39: ADDHL(SP); { cyc = 8; break; }
     case 0x3A: A = rd(g, rHL); SETHL(rHL - 1); { cyc = 8; break; }
     case 0x3B: SP--; { cyc = 8; break; }
@@ -1726,10 +1752,63 @@ int gb_init(gb_t *g, uint8_t *rom, uint32_t rom_size, uint8_t *sram, uint32_t sr
     if (rom_size < 0x8000 || (rom_size & (rom_size - 1))) return -1;
     if (sram_size & (sram_size - 1)) return -2;
     memset(g, 0, sizeof *g);
+    memset(idle_cache, 0, sizeof idle_cache);   /* a new ROM may sit at the same address */
     g->rom = rom;
     g->rom_size = rom_size;
     g->sram = sram;
     g->sram_size = sram ? sram_size : 0;
     gb_reset(g);
     return 0;
+}
+
+/* idle loop helpers (see idle_cache above); kept at the end of the file so
+ * that they do not move the hot code's cache positions */
+static bool idle_ram(uint16_t a) { return (a >= 0xC000 && a < 0xE000) || (a >= 0xFF80 && a != 0xFFFF); }
+
+/* cycles of one pass of the loop tgt..br (br = the branch back), 0 if not idle */
+static int idle_len(gb_t *g, uint16_t tgt, uint16_t br) {
+    if (br >= 0x8000 || (tgt >> 12) != (br >> 12)) return 0;
+    const uint8_t *page = g->rmap[tgt >> 12];
+    if (!page) return 0;
+    unsigned slot = (tgt ^ (tgt >> 3)) & 7;
+    if (idle_cache[slot].page == page && idle_cache[slot].pc == tgt) return idle_cache[slot].len;
+    const uint8_t *m = page - (tgt & 0xF000);   /* m[addr] for addresses on this page */
+    uint16_t a = tgt;
+    int len = 0;
+    if (tgt != br) {   /* "jr @" alone is an idle loop too */
+        /* A = a WRAM/HRAM byte */
+        if (m[a] == 0xF0 && idle_ram((uint16_t)(0xFF00 | m[a + 1]))) { a += 2; len += 12; }
+        else if (m[a] == 0xFA && idle_ram((uint16_t)(m[a + 1] | (m[a + 2] << 8)))) { a += 3; len += 16; }
+        else goto no;
+        /* then up to 3 tests of A that set Z/C from A alone */
+        for (int n = 0; n < 3 && a < br; n++) {
+            uint8_t op = m[a];
+            if (op == 0xA7 || op == 0xB7) { a += 1; len += 4; }                       /* and a / or a */
+            else if (op == 0xE6 || op == 0xF6 || op == 0xEE || op == 0xFE) { a += 2; len += 8; } /* and/or/xor/cp n */
+            else if (op == 0xCB && (m[a + 1] & 0xC7) == 0x47) { a += 2; len += 8; }   /* bit b,a */
+            else goto no;
+        }
+        if (a != br) goto no;
+    }
+    len += 12;   /* the branch back, taken */
+    idle_cache[slot].page = page; idle_cache[slot].pc = tgt; idle_cache[slot].len = (uint16_t)len;
+    return len;
+no:
+    idle_cache[slot].page = page; idle_cache[slot].pc = tgt; idle_cache[slot].len = 0;
+    return 0;
+}
+
+/* At a taken jump from br back to tgt (pend = cycles before the jump): skip
+ * the whole passes before the next event. The pass that ends here must have
+ * started after the last interrupt, or the value it tested may be stale (an
+ * interrupt handler between the load and the jump may have changed it), so
+ * the first pass after an interrupt only arms the loop. Returns the new
+ * cycle count, or -1 if this is no idle loop. */
+static __attribute__((noinline)) int32_t idle_skip(gb_t *g, uint16_t tgt, uint16_t br, int32_t pend) {
+    int l = idle_len(g, tgt, br);
+    if (!l) return -1;   /* the caller remembers it and stops asking */
+    if (idle_armed != tgt) { idle_armed = tgt; return pend; }
+    int32_t r = g->next_event - pend - 13;   /* passes must end before the event */
+    if (r >= l) pend += r / l * l;
+    return pend;
 }
