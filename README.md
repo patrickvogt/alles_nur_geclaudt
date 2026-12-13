@@ -105,15 +105,15 @@ build.sh         build script
 
 ## Performance
 
-The N64 CPU (93.75 MHz) is tight for a Game Boy emulator, so the emulator core is optimized for the N64's caches. `sim/` contains a simulator of the VR4300 (instruction and data cache, pipeline stalls) that runs the emulator core compiled with the N64 compiler. Estimates with a medium assumption for memory latency:
+The N64 CPU (93.75 MHz) is tight for a Game Boy emulator, so the emulator core is optimized for the N64's caches. `sim/` contains a simulator of the VR4300 (instruction and data cache, pipeline stalls) that runs the emulator core compiled with the N64 compiler and the same flags as the ROM. Estimates with a medium assumption for memory latency:
 
 | Scenario                                  | Game speed | Displayed frames/s |
 |-------------------------------------------|-----------:|-------------------:|
 | Game, CPU 30 % busy, simple graphics      | 100 %      | 60                 |
-| Game, CPU 50 %, heavy graphics            | 100 %      | ~50                |
-| GBC game, CPU 50 %, heavy graphics        | 100 %      | ~39                |
-| Constant CPU load (test program)          | 100 %      | ~24                |
-| GBC double speed, CPU 50 %                | ~95 %      | ~14                |
+| Game, CPU 50 %, heavy graphics            | 100 %      | ~45                |
+| GBC game, CPU 50 %, heavy graphics        | 100 %      | ~43                |
+| Constant CPU load (test program)          | 100 %      | ~37                |
+| GBC double speed, CPU 50 %                | 100 %      | ~18                |
 
 When time gets short, ANG skips drawing single frames; game logic and sound keep running at the original speed. On PAL TVs (50 Hz) about every sixth frame is dropped anyway.
 

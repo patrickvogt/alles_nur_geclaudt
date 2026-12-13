@@ -130,7 +130,10 @@ typedef struct gb {
 
     /* ---- cold: big memories ---- */
     uint8_t oam[0xA0];
-    uint8_t vram[2][0x2000];
+    /* +1 KiB gap: with banks exactly 8 KiB apart, tile map and CGB attribute
+     * map (and both tile banks) would share D-cache lines and evict each
+     * other on every tile (about -20 % render time for GBC games) */
+    uint8_t vram[2][0x2000 + 0x400];
     uint8_t wram[8][0x1000];
 } gb_t;
 

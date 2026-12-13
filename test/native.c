@@ -33,13 +33,16 @@ int main(int argc, char **argv) {
     clock_t t0 = clock();
     int16_t tmp[4096 * 2];
     long samples = 0;
+    uint32_t audio_hash = 2166136261u;   /* FNV-1a over all samples: compare builds bit-exactly */
     for (int i = 0; i < frames; i++) {
         gb_run_frame(&g);
-        samples += gb_audio_read(&g, tmp, 4096);
+        uint32_t n = gb_audio_read(&g, tmp, 4096);
+        for (uint32_t k = 0; k < n * 2; k++) audio_hash = (audio_hash ^ (uint16_t)tmp[k]) * 16777619u;
+        samples += n;
     }
     double secs = (double)(clock() - t0) / CLOCKS_PER_SEC;
-    fprintf(stderr, "\n%d frames in %.2fs (%.0f fps), %ld audio frames, cgb=%d mbc=%d\n",
-            frames, secs, frames / (secs > 0 ? secs : 1e-9), samples, g.cgb, g.mbc);
+    fprintf(stderr, "\n%d frames in %.2fs (%.0f fps), %ld audio frames (hash %08x), cgb=%d mbc=%d\n",
+            frames, secs, frames / (secs > 0 ? secs : 1e-9), samples, (unsigned)audio_hash, g.cgb, g.mbc);
 
     /* blargg: result also stored at $A000 (status) with signature DE B0 61, text from $A004 */
     if (sram && ssz >= 0x100 && sram[1] == 0xDE && sram[2] == 0xB0 && sram[3] == 0x61)

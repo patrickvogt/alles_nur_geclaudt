@@ -707,9 +707,12 @@ static void frame_seq(gb_t *g) {
     g->fs_step = (s + 1) & 7;
 }
 
+/* The channel loops are unrolled so that every switch on the channel number
+ * folds away; apu_advance/apu_emit run once per output sample. */
 static void apu_advance(gb_t *g, int cyc) {
     g->fs_timer -= cyc;
     while (g->fs_timer <= 0) { g->fs_timer += 8192; frame_seq(g); }
+#pragma GCC unroll 4
     for (int n = 0; n < 4; n++) {
         gb_chan_t *c = &g->ch[n];
         if (!c->on) continue;
@@ -717,7 +720,8 @@ static void apu_advance(gb_t *g, int cyc) {
         if (c->timer > 0) continue;
         int p = chan_period(g, n);
         if (n < 3) {
-            int steps = 1 + (-c->timer) / p;
+            /* usually a single step per sample: avoid the division (37 cycles) */
+            int steps = c->timer + p > 0 ? 1 : 1 + (-c->timer) / p;
             c->timer += steps * p;
             c->pos = (c->pos + steps) & (n < 2 ? 7 : 31);
         } else {
@@ -732,7 +736,7 @@ static void apu_advance(gb_t *g, int cyc) {
     }
 }
 
-static inline int chan_out(gb_t *g, int n) {
+static inline __attribute__((always_inline)) int chan_out(gb_t *g, int n) {
     gb_chan_t *c = &g->ch[n];
     if (!c->dac) return 0;
     int v = 0;
@@ -757,6 +761,7 @@ static void apu_emit(gb_t *g) {
     int l = 0, r = 0;
     if (g->apu_on) {
         uint8_t nr51 = g->io[0x25];
+#pragma GCC unroll 4
         for (int n = 0; n < 4; n++) {
             int v = chan_out(g, n);
             if (nr51 & (0x10 << n)) l += v;
@@ -891,8 +896,21 @@ uint32_t gb_audio_read(gb_t *g, int16_t *dst, uint32_t frames) {
  * the compiler keeps them in MIPS registers. The LD/ALU cases were generated
  * from the original reference interpreter.
  * ==================================================================== */
-#define RD(a_) rd(g, (uint16_t)(a_))
-#define WR(a_, v_) wr(g, (uint16_t)(a_), (uint8_t)(v_))
+/* Memory access inside cpu_run. The fast path is a page-table lookup. The
+ * slow path (IO, cartridge RAM/MBC, OAM, HRAM) may bring the hardware up to
+ * date, so the cycle counter goes back to g first; afterwards it is
+ * reloaded and the interrupt state is re-checked (an IO access can
+ * raise an interrupt or write IE/IF). */
+#define CPU_RELOAD() do { pend = g->pending; chk = true; } while (0)
+#define RD(a_) ({ uint16_t ra_ = (uint16_t)(a_); const uint8_t *rp_ = g->rmap[ra_ >> 12]; uint8_t rv_; \
+    if (__builtin_expect(rp_ != NULL, 1)) rv_ = rp_[ra_ & 0xFFF]; \
+    else { g->pending = pend; rv_ = rd_slow(g, ra_); CPU_RELOAD(); } rv_; })
+#define WR(a_, v_) do { uint16_t wa_ = (uint16_t)(a_); uint8_t wv_ = (uint8_t)(v_); uint8_t *wp_ = g->wmap[wa_ >> 12]; \
+    if (__builtin_expect(wp_ != NULL, 1)) wp_[wa_ & 0xFFF] = wv_; \
+    else { g->pending = pend; wr_slow(g, wa_, wv_); CPU_RELOAD(); } } while (0)
+/* the opcode cases below also call rd()/wr() directly */
+#define rd(g_, a_) RD(a_)
+#define wr(g_, a_, v_) WR(a_, v_)
 #define rBC ((uint16_t)((B << 8) | C))
 #define rDE ((uint16_t)((D << 8) | E))
 #define rHL ((uint16_t)((H << 8) | L))
@@ -934,38 +952,52 @@ uint32_t gb_audio_read(gb_t *g, int16_t *dst, uint32_t frames) {
 #define CB_SRL(x)  do { uint8_t v_ = (x); CB_SET(x, v_ >> 1, v_ & 1); } while (0)
 #define CB_BIT(b, v) do { F = (uint8_t)((F & FC) | FH | (((v) & (1 << (b))) ? 0 : FZ)); } while (0)
 
-/* Runs instructions until the next scheduled event (or end of frame). */
+/* Runs instructions until the next scheduled event (or end of frame).
+ * The cycle counter lives in a register. Interrupts, HALT,
+ * the EI delay and the HALT bug are only looked at when something may have
+ * changed them ("chk"): on entry, after a slow memory access and after
+ * EI/RETI/HALT. Nothing else can raise or enable an interrupt. */
 static void cpu_run(gb_t *g) {
     uint8_t A = g->a, F = g->f, B = g->b, C = g->c, D = g->d, E = g->e, H = g->h, L = g->l;
     uint16_t SP = g->sp, PC = g->pc;
-    while (g->pending < g->next_event && !g->frame_done) {
+    int32_t pend = g->pending;
+    bool chk = true;
+    while (pend < g->next_event) {
         int cyc;
-        uint8_t pend = g->ie & IF & 0x1F;
-        if (pend) {
-            g->halted = false;
-            if (g->ime) {
-                int i = 0;
-                while (!(pend & (1 << i))) i++;
-                IF &= ~(1 << i);
-                g->ime = false;
-                g->ime_pending = false;
-                PUSH(PC);
-                PC = (uint16_t)(0x40 + i * 8);
-                g->pending += 20;
+        uint8_t op;
+        if (chk) {
+            chk = false;
+            uint8_t irq = g->ie & IF & 0x1F;
+            if (irq) {
+                g->halted = false;
+                if (g->ime) {
+                    int i = 0;
+                    while (!(irq & (1 << i))) i++;
+                    IF &= ~(1 << i);
+                    g->ime = false;
+                    g->ime_pending = false;
+                    PUSH(PC);
+                    PC = (uint16_t)(0x40 + i * 8);
+                    pend += 20;
+                    chk = true;
+                    continue;
+                }
+            }
+            if (g->halted) {
+                int c2 = g->next_event - pend;
+                if (c2 < 4) c2 = 4;
+                pend += (c2 + 3) & ~3;
+                chk = true;
                 continue;
             }
+            /* EI takes effect after the next instruction: check again after it */
+            if (g->ime_pending) { g->ime_pending = false; g->ime = true; chk = true; }
+            /* HALT bug: the byte after HALT is read twice */
+            if (g->halt_bug) { g->halt_bug = false; op = RD(PC); goto exec; }
         }
-        if (g->halted) {
-            int c2 = g->next_event - g->pending;
-            if (c2 < 4) c2 = 4;
-            g->pending += (c2 + 3) & ~3;
-            continue;
-        }
-        if (g->ime_pending) { g->ime_pending = false; g->ime = true; }
-
-        uint8_t op = RD(PC);
-        if (g->halt_bug) g->halt_bug = false; else PC++;
-
+        op = RD(PC);
+        PC++;
+    exec:;
         uint16_t t;
         uint8_t v;
         (void)t; (void)v;
@@ -1026,7 +1058,7 @@ static void cpu_run(gb_t *g) {
     case 0x75: WR(rHL, L); cyc = 8; break;
     case 0x76: /* HALT */
         if (!g->ime && (g->ie & IF & 0x1F)) g->halt_bug = true; else g->halted = true;
-        cyc = 4; break;
+        chk = true; cyc = 4; break;
     case 0x77: WR(rHL, A); cyc = 8; break;
     case 0x78: A = B; cyc = 4; break;
     case 0x79: A = C; cyc = 4; break;
@@ -1252,7 +1284,7 @@ static void cpu_run(gb_t *g) {
     case 0xD5: PUSH(rDE); { cyc = 16; break; }
     case 0xD6: ALU(2, IMM8()); { cyc = 8; break; }
     case 0xD8: if (F & FC) { PC = POP(); { cyc = 20; break; } } { cyc = 8; break; }
-    case 0xD9: PC = POP(); g->ime = true; { cyc = 16; break; }
+    case 0xD9: PC = POP(); g->ime = true; chk = true; { cyc = 16; break; }
     case 0xDA: t = IMM16(); if (F & FC) { PC = t; { cyc = 16; break; } } { cyc = 12; break; }
     case 0xDC: t = IMM16(); if (F & FC) { PUSH(PC); PC = t; { cyc = 24; break; } } { cyc = 12; break; }
     case 0xDE: ALU(3, IMM8()); { cyc = 8; break; }
@@ -1276,7 +1308,7 @@ static void cpu_run(gb_t *g) {
     case 0xF8: SETHL(SPE8()); { cyc = 12; break; }
     case 0xF9: SP = rHL; { cyc = 8; break; }
     case 0xFA: A = rd(g, IMM16()); { cyc = 16; break; }
-    case 0xFB: g->ime_pending = true; { cyc = 4; break; }
+    case 0xFB: g->ime_pending = true; chk = true; { cyc = 4; break; }
     case 0xFE: ALU(7, IMM8()); { cyc = 8; break; }
 
     case 0xC7: case 0xCF: case 0xD7: case 0xDF:
@@ -1287,13 +1319,17 @@ static void cpu_run(gb_t *g) {
         PC--;
         g->halted = true;
         g->ime = false;
+        chk = true;
         { cyc = 4; break; }
         }
-        g->pending += cyc;
+        pend += cyc;
     }
+    g->pending = pend;
     g->a = A; g->f = F; g->b = B; g->c = C; g->d = D; g->e = E; g->h = H; g->l = L;
     g->sp = SP; g->pc = PC;
 }
+#undef rd
+#undef wr
 
 /* ======================================================================
  * Public API
@@ -1330,6 +1366,7 @@ static void schedule(gb_t *g) {
     }
     if (g->serial_timer > 0 && g->serial_timer < ev) ev = g->serial_timer;
     if (ev < 1) ev = 1;
+    if (g->frame_done) ev = 0;   /* makes cpu_run return at once */
     g->next_event = ev;
 }
 
