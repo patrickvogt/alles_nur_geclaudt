@@ -1853,12 +1853,21 @@ no:
  * cycle count, or -1 if this is no idle loop. */
 static __attribute__((noinline)) int32_t idle_skip(gb_t *g, uint16_t tgt, uint16_t br, int32_t pend,
                                                    uint16_t hl, uint16_t de, uint16_t bc) {
-    int src = 0, l = idle_len(g, tgt, br, &src);
-    if (!l) return -1;   /* the caller remembers it and stops asking */
+    static const uint8_t *armed_page;   /* the armed loop's ROM page, length and source */
+    static int armed_len, armed_src;
+    int src, l;
+    if (tgt == idle_armed && g->rmap[tgt >> 12] == armed_page) { l = armed_len; src = armed_src; }
+    else {
+        src = 0; l = idle_len(g, tgt, br, &src);
+        if (!l) return -1;   /* the caller remembers it and stops asking */
+    }
     /* through a register pair: only if it points to WRAM/HRAM right now (the
      * pair does not change inside the loop) */
     if (src && !idle_ram(src == 1 ? hl : src == 2 ? de : bc)) return pend;
-    if (idle_armed != tgt) { idle_armed = tgt; return pend; }
+    if (idle_armed != tgt) {
+        idle_armed = tgt; armed_page = g->rmap[tgt >> 12]; armed_len = l; armed_src = src;
+        return pend;
+    }
     int32_t r = g->next_event - pend - 13;   /* passes must end before the event */
     if (r >= l) pend += r / l * l;
     return pend;
