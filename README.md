@@ -139,9 +139,9 @@ sh sim/placement.sh cpu_instrs.gb      # try all positions for the emulator stat
 - only tested in the emulator 'ares'. Couldn't find my N64/TransferPak yet.
 
 ## History (a.k.a. standing on the shoulders of giants)
--Super GB Booster and similar devices were released back in the day to play GB games (without) audio on the N64.
--TransferBoy (https://github.com/joeldipops/TransferBoy) tries to achieve the same goal. I didn't test it - the README mentions a performance of ~10 fps. Seems to be abandoned for the time.
--According to a German YTer (https://www.youtube.com/watch?v=2vGGkFmnuow) there is a (rom) patch for PS on the N64 to allow all GB(C) games to be loaded (and played) within its emulator and 18 of 25 games worked in his initial test. Unfortunately nearly all of the GBC games and Wario Blast was not working (maybe SGB features?) - this game seems to work with this repo. Maybe he didn't use the RAM expansion.
--So the idea to 'unlock' the full potential of the TransferPak was definitely not new.
+- Super GB Booster and similar devices were released back in the day to play GB games (without) audio on the N64.
+- TransferBoy (https://github.com/joeldipops/TransferBoy) tries to achieve the same goal. I didn't test it - the README mentions a performance of ~10 fps. Seems to be abandoned for the time.
+- According to a German YTer (https://www.youtube.com/watch?v=2vGGkFmnuow) there is a (rom) patch for PS on the N64 to allow all GB(C) games to be loaded (and played) within its emulator and 18 of 25 games worked in his initial test. Unfortunately nearly all of the GBC games and Wario Blast was not working (maybe SGB features?) - this game seems to work with this repo. Maybe he didn't use the RAM expansion.
+- So the idea to 'unlock' the full potential of the TransferPak was definitely not new.
 
 If you can make it better fork or copy it, I will need the time to find my hardware and test it, will probably take some time until I can fix any bugs which occur on real hardware.
