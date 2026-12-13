@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # ANG - Alles nur geclaudt: build script
 #
-#   ./build.sh [command] [--docker | --local]
+#   ./build.sh [command] [--docker | --local] [--no-audio]
 #
 # commands:
 #   rom        (default) build alles_nur_geclaudt.z64
@@ -26,6 +26,9 @@
 #   default:  N64_INST with libdragon already installed -> use it;
 #             Linux with the tools above -> --local; otherwise -> --docker
 #
+# --no-audio  build without any sound (no samples, no N64 audio output), as a
+#             speed reference. The ROM is then alles_nur_geclaudt_noaudio.z64.
+#
 # environment:
 #   N64_INST        use an existing toolchain/libdragon installation
 #   DEPS_DIR        where to put downloaded dependencies (default: ./deps)
@@ -47,10 +50,12 @@ JOBS="${JOBS:-$(nproc 2>/dev/null || echo 4)}"
 
 cmd="rom"
 mode="auto"
+ANG_AUDIO="${ANG_AUDIO:-1}"
 for arg in "$@"; do
     case "$arg" in
         --docker) mode="docker" ;;
         --local)  mode="local" ;;
+        --no-audio) ANG_AUDIO=0 ;;
         rom|native|sim|deps|clean|distclean) cmd="$arg" ;;
         -h|--help) sed -n '2,36p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) echo "unknown argument: $arg (see ./build.sh --help)" >&2; exit 1 ;;
@@ -64,10 +69,10 @@ have() { command -v "$1" >/dev/null 2>&1; }
 # ---------------------------------------------------------------- simple commands
 case "$cmd" in
     clean)
-        rm -rf build alles_nur_geclaudt.z64
+        rm -rf build alles_nur_geclaudt.z64 alles_nur_geclaudt_noaudio.z64
         log "build output removed"; exit 0 ;;
     distclean)
-        rm -rf build alles_nur_geclaudt.z64 deps
+        rm -rf build alles_nur_geclaudt.z64 alles_nur_geclaudt_noaudio.z64 deps
         have docker && docker volume rm "$DOCKER_VOLUME" >/dev/null 2>&1 || true
         log "build output and dependencies removed"; exit 0 ;;
     native)
@@ -76,7 +81,8 @@ case "$cmd" in
         have "$CC" || CC=gcc
         have "$CC" || die "no host C compiler found (set CC=...)"
         mkdir -p build/native
-        "$CC" -O2 -Wall -std=gnu17 -Isrc -o build/native/ang_native test/native.c src/gb.c
+        native_def=""; [ "$ANG_AUDIO" = 0 ] && native_def="-DGB_NO_AUDIO"
+        "$CC" -O2 -Wall -std=gnu17 $native_def -Isrc -o build/native/ang_native test/native.c src/gb.c
         log "built build/native/ang_native  (usage: ang_native <rom.gb> [frames] [out.ppm])"
         exit 0 ;;
 esac
@@ -110,7 +116,7 @@ if [ "$mode" = "docker" ]; then
     exec docker run --rm $tty_flag \
         -v "$host_dir:/work" -v "$DOCKER_VOLUME:/deps" \
         -e DEPS_DIR=/deps -e LIBDRAGON_REF="$LIBDRAGON_REF" -e JOBS="$JOBS" \
-        -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" \
+        -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" -e ANG_AUDIO="$ANG_AUDIO" \
         -w /work "$DOCKER_IMAGE" bash ./build.sh "$cmd" --local
 fi
 
@@ -175,7 +181,13 @@ else
     ensure_toolchain
     ensure_libdragon
 fi
-export N64_INST
+export N64_INST ANG_AUDIO
+# objects built with the other audio setting must not be reused
+if [ "$(cat build/.ang-audio 2>/dev/null)" != "$ANG_AUDIO" ]; then
+    rm -f build/*.o build/*.d
+    mkdir -p build && echo "$ANG_AUDIO" > build/.ang-audio
+fi
+ROM_OUT=alles_nur_geclaudt.z64; [ "$ANG_AUDIO" = 0 ] && ROM_OUT=alles_nur_geclaudt_noaudio.z64
 
 case "$cmd" in
     deps)
@@ -183,8 +195,8 @@ case "$cmd" in
     rom)
         log "building the ROM"
         make -j"$JOBS"
-        fix_owner build alles_nur_geclaudt.z64
-        log "done: alles_nur_geclaudt.z64" ;;
+        fix_owner build "$ROM_OUT"
+        log "done: $ROM_OUT" ;;
     sim)
         log "building the VR4300 simulator and benchmark"
         make -j"$JOBS"   # builds build/gb.o with the ROM's flags: the benchmark runs it

@@ -968,6 +968,11 @@ static void frame_seq(gb_t *g) {
 static void apu_advance(gb_t *g, int cyc) {
     g->fs_timer -= cyc;
     while (g->fs_timer <= 0) { g->fs_timer += 8192; frame_seq(g); }
+#ifdef GB_NO_AUDIO
+    /* no sound output: the waveform positions are never heard. Length,
+     * sweep and envelope above still run, the status in NR52 stays exact */
+    return;
+#endif
 #pragma GCC unroll 4
     for (int n = 0; n < 4; n++) {
         gb_chan_t *c = &g->ch[n];
@@ -1171,6 +1176,9 @@ uint32_t gb_audio_read(gb_t *g, int16_t *dst, uint32_t frames) {
 #define SETBC(v) do { uint16_t v_ = (uint16_t)(v); B = v_ >> 8; C = (uint8_t)v_; } while (0)
 #define SETDE(v) do { uint16_t v_ = (uint16_t)(v); D = v_ >> 8; E = (uint8_t)v_; } while (0)
 #define SETHL(v) do { uint16_t v_ = (uint16_t)(v); H = v_ >> 8; L = (uint8_t)v_; } while (0)
+/* the interpreter stays at its I-cache position when the code above
+ * shrinks (GB_NO_AUDIO) */
+TEXT_AT(288);
 /* Opcodes: through the page the PC is on (fetch_mem[addr], fetch_page = its
  * first address), saving the page-table lookup. Globals rather than locals
  * and the page change in a function of its own: cpu_run has no registers to
@@ -1712,6 +1720,9 @@ void gb_bench_apu_sync(gb_t *g) { apu_sync(g); }
 void gb_set_framebuffer(gb_t *g, uint16_t *fb, int stride) { g->fb = fb; g->fb_stride = stride; }
 
 void gb_set_audio(gb_t *g, uint32_t rate, int16_t *ring, uint32_t frames) {
+#ifdef GB_NO_AUDIO
+    rate = 0; ring = NULL; frames = 0;   /* built without sound: no samples */
+#endif
     g->sample_rate = rate;
     g->abuf = ring;
     g->abuf_len = frames;

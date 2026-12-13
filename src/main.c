@@ -23,7 +23,7 @@ static GB_PLACED(gb_slot);
 static cart_info_t cart;
 static uint8_t *rom, *sram;
 static uint16_t gbfb[GB_W * GB_H] __attribute__((aligned(16)));
-static int16_t ring[RING_FRAMES * 2];
+static int16_t ring[RING_FRAMES * 2] __attribute__((unused));   /* kept with --no-audio: same memory layout */
 static bool smooth_filter = true;
 static int palette_idx = 0;
 
@@ -329,6 +329,12 @@ static int last_stride;
  * samples than the AI plays; padding the gaps sounds scratchy. Instead the
  * samples there are get stretched over the buffer: the sound then slows
  * down with the game, without clicks. */
+#ifdef GB_NO_AUDIO
+/* built with ./build.sh --no-audio: no sound at all (reference for speed) */
+static void audio_on(void) {}
+static void audio_off(void) {}
+static void feed_audio(void) {}
+#else
 #define AUDIO_MAX_LEN 2048
 static int16_t stretch_in[(AUDIO_MAX_LEN + 1) * 2];
 static int16_t audio_last[2];       /* last sample played, for seamless stretching */
@@ -372,6 +378,14 @@ static void feed_audio(void) {
         audio_write_end();
     }
 }
+
+static void audio_on(void) {
+    audio_init(AUDIO_RATE, 4);
+    gb_set_audio(&gb, (uint32_t)audio_get_frequency(), ring, RING_FRAMES);
+}
+
+static void audio_off(void) { audio_close(); }
+#endif
 
 static int save_to_cart(void) {
     if (!cart.ram_size) return 0;
@@ -467,10 +481,9 @@ static bool pause_menu(void) {
 
 static void run_game(void) {
     video_game_mode();
-    audio_init(AUDIO_RATE, 4);
     memset(gbfb, 0, sizeof gbfb);
     gb_set_framebuffer(&gb, gbfb, GB_W);
-    gb_set_audio(&gb, (uint32_t)audio_get_frequency(), ring, RING_FRAMES);
+    audio_on();
 
     const uint64_t frame_ticks = (uint64_t)TICKS_PER_SECOND * GB_CYCLES_PER_FRAME / GB_CLOCK;
     uint64_t next = get_ticks();
@@ -483,11 +496,10 @@ static void run_game(void) {
         gb.keys = read_keys(held, in);
 
         if (pressed.l) {
-            audio_close();
+            audio_off();
             bool cont = pause_menu();
             if (!cont) break;
-            audio_init(AUDIO_RATE, 4);
-            gb_set_audio(&gb, (uint32_t)audio_get_frequency(), ring, RING_FRAMES);
+            audio_on();
             next = get_ticks();
             continue;
         }
@@ -520,7 +532,7 @@ static void run_game(void) {
             last_stride = (int)(s->stride / 2);
         }
     }
-    audio_close();
+    audio_off();
 }
 
 /* libdragon registers its accessory detection (Transfer Pak probe) only via a

@@ -6,8 +6,14 @@ SOURCE_DIR = src
 include $(N64_INST)/include/n64.mk
 
 N64_CFLAGS += -O2 -Wno-error
+# ANG_AUDIO=0 (./build.sh --no-audio): no sound at all, for speed comparisons
+ROM = alles_nur_geclaudt
+ifeq ($(ANG_AUDIO),0)
+N64_CFLAGS += -DGB_NO_AUDIO
+ROM = alles_nur_geclaudt_noaudio
+endif
 
-all: alles_nur_geclaudt.z64
+all: $(ROM).z64
 
 OBJS = $(BUILD_DIR)/main.o $(BUILD_DIR)/gb.o $(BUILD_DIR)/cart.o
 
@@ -16,11 +22,11 @@ OBJS = $(BUILD_DIR)/main.o $(BUILD_DIR)/gb.o $(BUILD_DIR)/cart.o
 # this very object file
 $(BUILD_DIR)/gb.o: CFLAGS += -fno-function-sections -fno-data-sections -fno-toplevel-reorder
 
-alles_nur_geclaudt.z64: N64_ROM_TITLE = "ALLES NUR GECLAUDT"
-$(BUILD_DIR)/alles_nur_geclaudt.elf: $(OBJS)
+$(ROM).z64: N64_ROM_TITLE = "ALLES NUR GECLAUDT"
+$(BUILD_DIR)/$(ROM).elf: $(OBJS)
 
 clean:
-	rm -rf $(BUILD_DIR) alles_nur_geclaudt.z64
+	rm -rf $(BUILD_DIR) alles_nur_geclaudt.z64 alles_nur_geclaudt_noaudio.z64
 
 -include $(wildcard $(BUILD_DIR)/*.d)
 

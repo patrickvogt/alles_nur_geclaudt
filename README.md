@@ -88,6 +88,7 @@ Nothing is installed system-wide; everything goes into `deps/`. The first build 
 | `./build.sh deps`       | only fetch the toolchain and libdragon |
 | `./build.sh clean`      | remove the build output |
 | `./build.sh distclean`  | also remove the downloaded dependencies |
+| `./build.sh --no-audio` | build without any sound, as a speed reference: `alles_nur_geclaudt_noaudio.z64` (also works with `native` and `sim`) |
 
 Environment variables: `N64_INST`, `DEPS_DIR`, `LIBDRAGON_REF` (a different libdragon version), `JOBS`.
 

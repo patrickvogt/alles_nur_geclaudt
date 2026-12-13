@@ -164,6 +164,8 @@ typedef struct gb {
 int  gb_init(gb_t *g, uint8_t *rom, uint32_t rom_size, uint8_t *sram, uint32_t sram_size);
 void gb_reset(gb_t *g);
 void gb_set_framebuffer(gb_t *g, uint16_t *fb, int stride_pixels);
+/* Built with GB_NO_AUDIO (./build.sh --no-audio) no samples are made:
+ * the sound registers still behave, gb_audio_read returns nothing. */
 void gb_set_audio(gb_t *g, uint32_t sample_rate, int16_t *ring, uint32_t ring_frames);
 void gb_run_frame(gb_t *g);
 uint32_t gb_audio_available(gb_t *g);
