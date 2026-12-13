@@ -30,6 +30,7 @@ static void apu_write(gb_t *g, uint8_t r, uint8_t v);
 static void stat_update(gb_t *g);
 static void gb_sync(gb_t *g);
 static void schedule(gb_t *g);
+static void cgb_pair_update(gb_t *g, int pal);
 
 /* ======================================================================
  * Cartridge header
@@ -347,6 +348,7 @@ static void io_write_(gb_t *g, uint8_t r, uint8_t v) {
             int i = g->io[0x68] & 0x3F;
             g->bgpal[i] = v;
             g->bgcol[i >> 1] = cgb_color(g->bgpal, i >> 1);
+            cgb_pair_update(g, i >> 3);
             if (g->io[0x68] & 0x80) g->io[0x68] = 0x80 | ((i + 1) & 0x3F);
         }
         return;
@@ -460,16 +462,22 @@ typedef uint16_t u16_alias __attribute__((may_alias));
 #define PAIR(left, right, bits) (((uint32_t)(right) << (bits)) | (left))
 #endif
 
+/* BG colour index pairs for line_bg */
+static const uint16_t lb2[16] = {
+    PAIR(0,0,8), PAIR(0,1,8), PAIR(0,2,8), PAIR(0,3,8), PAIR(1,0,8), PAIR(1,1,8), PAIR(1,2,8), PAIR(1,3,8),
+    PAIR(2,0,8), PAIR(2,1,8), PAIR(2,2,8), PAIR(2,3,8), PAIR(3,0,8), PAIR(3,1,8), PAIR(3,2,8), PAIR(3,3,8),
+};
+
+static void cgb_pair_update(gb_t *g, int p) {
+    const uint16_t *c = &g->bgcol[p * 4];
+    for (int i = 0; i < 16; i++) g->bg_cpal2[p][i] = PAIR(c[i >> 2], c[i & 3], 16);
+}
+
 static void draw_tiles_dmg(gb_t *g, uint16_t *restrict out, int x, int x1, uint16_t map, int sx, int sy, bool need_bg) {
     bool unsigned_idx = g->io[0x40] & 0x10;
     const uint8_t *maprow = &g->vram[0][map + ((sy >> 3) & 31) * 32];
     const uint8_t *trow = &g->vram[0][(sy & 7) * 2];
     uint8_t *restrict lb = g->line_bg;
-    /* BG index pairs for line_bg (DMG has no BG priority bit) */
-    static const uint16_t lb2[16] = {
-        PAIR(0,0,8), PAIR(0,1,8), PAIR(0,2,8), PAIR(0,3,8), PAIR(1,0,8), PAIR(1,1,8), PAIR(1,2,8), PAIR(1,3,8),
-        PAIR(2,0,8), PAIR(2,1,8), PAIR(2,2,8), PAIR(2,3,8), PAIR(3,0,8), PAIR(3,1,8), PAIR(3,2,8), PAIR(3,3,8),
-    };
     uint16_t pal[4] UNINIT;
     uint8_t bgp = g->io[0x47];
     for (int i = 0; i < 4; i++) pal[i] = g->dmg_pal[(bgp >> (i * 2)) & 3];
@@ -529,8 +537,89 @@ static void draw_tiles_dmg(gb_t *g, uint16_t *restrict out, int x, int x1, uint1
 #undef EMIT1
 }
 
+/* CGB background/window: like draw_tiles_dmg, but every tile has its own
+ * palette, bank, flips and priority. When tiles start at an odd x, the first
+ * pixel pair of a tile combines the last pixel of the previous tile (cp, lp)
+ * with its first pixel and is assembled by hand; the other three pairs come
+ * from the tile's palette pair table. */
+static void draw_tiles_cgb(gb_t *g, uint16_t *restrict out, int x, int x1, uint16_t map, int sx, int sy, bool need_bg) {
+    bool unsigned_idx = g->io[0x40] & 0x10;
+    int fy = sy & 7;
+    int rowoff = map + ((sy >> 3) & 31) * 32;
+    const uint8_t *maprow = &g->vram[0][rowoff], *attrrow = &g->vram[1][rowoff];
+    uint8_t *restrict lb = g->line_bg;
+    int tx = (sx >> 3) & 31;
+    uint32_t q;                       /* pattern of the current tile */
+    const uint16_t *pal;              /* its palette */
+    const uint32_t *pal2;             /* its pixel pair table */
+    uint8_t prio;                     /* 0x80 if BG has priority over sprites */
+#define NEXT_TILE() do { uint8_t t_ = maprow[tx], a_ = attrrow[tx]; tx = (tx + 1) & 31; \
+    int r_ = (a_ & 0x40) ? 7 - fy : fy; \
+    const uint8_t *tb_ = &g->vram[(a_ >> 3) & 1][(unsigned_idx ? t_ * 16 : 0x1000 + (int8_t)t_ * 16) + r_ * 2]; \
+    q = tile_pattern(g, tb_[0], tb_[1], a_ & 0x20); \
+    pal = &g->bgcol[(a_ & 7) * 4]; pal2 = g->bg_cpal2[a_ & 7]; prio = a_ & 0x80; } while (0)
+#define EMIT1() do { unsigned ci_ = (q >> (2 * --qn)) & 3; out[x] = pal[ci_]; \
+    if (need_bg) lb[x] = (uint8_t)(ci_ | prio); \
+    x++; } while (0)
+
+    NEXT_TILE();
+    int qn = 8 - (sx & 7);
+    int keep = (x + qn) & 1;
+    while (qn > keep && x < x1) EMIT1();
+    if (qn) {
+        /* one pixel of the previous tile is pending */
+        uint16_t cp = pal[q & 3];
+        uint8_t lp = (uint8_t)((q & 3) | prio);
+        while (x + 8 <= x1) {
+            NEXT_TILE();
+            u32_alias *o = (u32_alias *)&out[x];
+            o[0] = PAIR(cp, pal[q >> 14], 16); o[1] = pal2[(q >> 10) & 15];
+            o[2] = pal2[(q >> 6) & 15];        o[3] = pal2[(q >> 2) & 15];
+            if (need_bg) {
+                u16_alias *b = (u16_alias *)&lb[x];
+                uint16_t pp = prio ? 0x8080 : 0;
+                b[0] = (uint16_t)PAIR(lp, (q >> 14) | prio, 8); b[1] = lb2[(q >> 10) & 15] | pp;
+                b[2] = lb2[(q >> 6) & 15] | pp;               b[3] = lb2[(q >> 2) & 15] | pp;
+            }
+            cp = pal[q & 3];
+            lp = (uint8_t)((q & 3) | prio);
+            x += 8;
+        }
+        if (x < x1) {
+            out[x] = cp;
+            if (need_bg) lb[x] = lp;
+            x++;
+        }
+        qn = 0;
+    } else {
+        while (x + 8 <= x1) {
+            NEXT_TILE();
+            u32_alias *o = (u32_alias *)&out[x];
+            o[0] = pal2[(q >> 12) & 15]; o[1] = pal2[(q >> 8) & 15];
+            o[2] = pal2[(q >> 4) & 15];  o[3] = pal2[q & 15];
+            if (need_bg) {
+                u16_alias *b = (u16_alias *)&lb[x];
+                uint16_t pp = prio ? 0x8080 : 0;
+                b[0] = lb2[(q >> 12) & 15] | pp; b[1] = lb2[(q >> 8) & 15] | pp;
+                b[2] = lb2[(q >> 4) & 15] | pp;  b[3] = lb2[q & 15] | pp;
+            }
+            x += 8;
+        }
+    }
+    while (x < x1) {
+        if (!qn) { NEXT_TILE(); qn = 8; }
+        EMIT1();
+    }
+#undef NEXT_TILE
+#undef EMIT1
+}
+
 static void draw_tiles(gb_t *g, uint16_t *restrict out, int x, int x1, uint16_t map, int sx, int sy, bool need_bg) {
-    if (!g->cgb && !((uintptr_t)out & 3)) { draw_tiles_dmg(g, out, x, x1, map, sx, sy, need_bg); return; }
+    if (!((uintptr_t)out & 3)) {
+        if (g->cgb) draw_tiles_cgb(g, out, x, x1, map, sx, sy, need_bg);
+        else draw_tiles_dmg(g, out, x, x1, map, sx, sy, need_bg);
+        return;
+    }
     uint8_t lcdc = g->io[0x40];
     bool unsigned_idx = lcdc & 0x10;
     int fy = sy & 7;
@@ -582,7 +671,7 @@ static void render_line(gb_t *g) {
     cache_create_row(out);
 
     /* sprite selection first: BG priority info is only needed with sprites */
-    int idx[10], n = 0;
+    int idx[10] UNINIT, n = 0;
     int h = (lcdc & 4) ? 16 : 8;
     if (lcdc & 2) {
         const uint8_t *o = g->oam;
@@ -616,11 +705,11 @@ static void render_line(gb_t *g) {
             idx[j + 1] = t;
         }
     }
-    uint8_t owned[GB_W + 16];          /* +8 margin each side: no bounds checks per pixel */
+    uint8_t owned[GB_W + 16] UNINIT;   /* +8 margin each side: no bounds checks per pixel */
     memset(owned, 0, sizeof owned);
     owned[0] = 0;
     bool bg_master = lcdc & 1;
-    uint16_t obp[2][4];
+    uint16_t obp[2][4] UNINIT;
     if (!g->cgb) {
         for (int i = 0; i < 4; i++) {
             obp[0][i] = g->dmg_pal[(g->io[0x48] >> (i * 2)) & 3];
@@ -645,17 +734,26 @@ static void render_line(gb_t *g) {
          * (never set on DMG), 0 when CGB master priority is off */
         uint8_t pm = (g->cgb && !bg_master) ? 0 : ((attr & 0x80) ? 0xFF : 0x80);
         int p0 = sx < 0 ? -sx : 0, p1 = sx > GB_W - 8 ? GB_W - sx : 8;
+        uint8_t *restrict ow = &owned[8];   /* indexed with the screen x */
+        const uint8_t *restrict bgl = g->line_bg;
+        if (p0 == 0 && p1 == 8) {   /* fully visible: unrolled, constant shifts */
+            ow += sx; bgl += sx;
+            uint16_t *restrict o2 = &out[sx];
+#define SPX(k) do { int ci_ = (pat >> (14 - 2 * (k))) & 3; \
+            if (ci_ && !ow[k]) { ow[k] = 1; uint8_t bg_ = bgl[k]; \
+                if (!((bg_ & 3) && (bg_ & pm))) o2[k] = pal[ci_]; } } while (0)
+            SPX(0); SPX(1); SPX(2); SPX(3); SPX(4); SPX(5); SPX(6); SPX(7);
+#undef SPX
+            continue;
+        }
         pat <<= 2 * p0;
-        uint8_t *restrict ow = &owned[sx + 8];
-        const uint8_t *restrict bgl = &g->line_bg[sx];
-        uint16_t *restrict o2 = &out[sx];
-        for (int px = p0; px < p1; px++, pat <<= 2) {
+        for (int px = sx + p0; px < sx + p1; px++, pat <<= 2) {
             int ci = (pat >> 14) & 3;
             if (!ci || ow[px]) continue;
             ow[px] = 1;
             uint8_t bg = bgl[px];
             if ((bg & 3) && (bg & pm)) continue;
-            o2[px] = pal[ci];
+            out[px] = pal[ci];
         }
     }
 }
@@ -1559,6 +1657,7 @@ void gb_reset(gb_t *g) {
 
     for (int i = 0; i < 64; i++) { g->bgpal[i] = 0xFF; g->objpal[i] = 0xFF; }
     for (int i = 0; i < 32; i++) { g->bgcol[i] = cgb_color(g->bgpal, i); g->objcol[i] = cgb_color(g->objpal, i); }
+    for (int p = 0; p < 8; p++) cgb_pair_update(g, p);
 
     g->dmg_pal[0] = gb_rgb(28, 31, 26);
     g->dmg_pal[1] = gb_rgb(17, 24, 14);

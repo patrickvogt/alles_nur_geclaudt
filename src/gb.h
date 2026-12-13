@@ -111,6 +111,7 @@ typedef struct gb {
     int fb_stride;       /* in pixels */
     uint16_t dmg_pal[4];
     uint32_t bg_pal2[16];  /* DMG: two pixels per 32-bit store (see draw_tiles_dmg) */
+    uint32_t bg_cpal2[8][16]; /* CGB: the same per BG palette, kept up to date on writes */
     /* tile row bytes -> 8 packed 2-bit pixels (normal / x-flipped); kept
      * here instead of as globals so that their cache position is fixed */
     uint16_t ilv[256], ilv_flip[256];
@@ -150,7 +151,7 @@ typedef struct gb {
  * the VR4300 simulator. GB_OFFSET was chosen with sim/placement.sh. */
 #define GB_ALIGN 8192
 #ifndef GB_OFFSET
-#define GB_OFFSET 3328   /* best of all positions in 256-byte steps (3072-3840 all good) */
+#define GB_OFFSET 2816   /* middle of the best range (2560-3072) of all positions in 256-byte steps */
 #endif
 /* declares a placed gb_t: "static GB_PLACED(slot);", then use slot.g */
 #define GB_PLACED(name) \

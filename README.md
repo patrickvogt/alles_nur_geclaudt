@@ -111,9 +111,9 @@ The N64 CPU (93.75 MHz) is tight for a Game Boy emulator, so the emulator core i
 |-------------------------------------------|-----------:|-------------------:|
 | Game, CPU 30 % busy, simple graphics      | 100 %      | 60                 |
 | Game, CPU 50 %, heavy graphics            | 100 %      | 60                 |
-| GBC game, CPU 50 %, heavy graphics        | 100 %      | ~51                |
-| Constant CPU load (test program)          | 100 %      | ~50                |
-| GBC double speed, CPU 50 %                | 100 %      | ~21                |
+| GBC game, CPU 50 %, heavy graphics        | 100 %      | ~58                |
+| Constant CPU load (test program)          | 100 %      | ~57                |
+| GBC double speed, CPU 50 %                | 100 %      | ~26                |
 
 When time gets short, ANG skips drawing single frames; game logic and sound keep running at the original speed. On PAL TVs (50 Hz) about every sixth frame is dropped anyway.
 
