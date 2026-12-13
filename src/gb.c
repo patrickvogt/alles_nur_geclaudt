@@ -1193,24 +1193,25 @@ uint32_t gb_audio_read(gb_t *g, int16_t *dst, uint32_t frames) {
 #define JR_TAKEN() do { int8_t d_ = (int8_t)v; \
     uint16_t t_ = (uint16_t)(PC + d_); \
     if (__builtin_expect(d_ < 0 && d_ >= -16 && t_ != no_idle, 0)) { \
-        int32_t np_ = idle_skip(g, t_, (uint16_t)(PC - 2), pend); \
+        int32_t np_ = idle_skip(g, t_, (uint16_t)(PC - 2), pend, rHL, rDE, rBC); \
         if (np_ < 0) no_idle = t_; else pend = np_; } \
     PC = t_; } while (0)
 
 /* Idle loops. Games often wait for an interrupt by polling a flag:
  *     wait: ldh a,[flag] / cp 1 / jr nz,wait
- * Such a loop only reads WRAM/HRAM into A, tests A and branches back. Until
+ * Such a loop only reads WRAM/HRAM into A (by address or through HL, DE or
+ * BC), tests A and branches back. Until
  * the next scheduled event nothing can change that memory (only an interrupt
  * handler can, and interrupts come from events), and every pass ends in the
  * same state as the one before. So when the branch back is taken, the whole
  * passes that end before the next event are counted instead of run, and the
  * last one runs normally: the timing stays exactly the same. Only loops in
  * ROM are recognized, so the result can be cached per ROM page. */
-static struct { const uint8_t *page; uint16_t pc; uint16_t len; } idle_cache[8];
+static struct { const uint8_t *page; uint16_t pc; uint8_t len, src; } idle_cache[8];
 
 static uint16_t idle_armed = 0xFFFF;   /* loop whose last pass ran without an interrupt */
 
-static int32_t idle_skip(gb_t *g, uint16_t tgt, uint16_t br, int32_t pend);
+static int32_t idle_skip(gb_t *g, uint16_t tgt, uint16_t br, int32_t pend, uint16_t hl, uint16_t de, uint16_t bc);
 
 /* Runs instructions until the next scheduled event (or end of frame).
  * The cycle counter lives in a register. Interrupts, HALT,
@@ -1765,20 +1766,24 @@ int gb_init(gb_t *g, uint8_t *rom, uint32_t rom_size, uint8_t *sram, uint32_t sr
  * that they do not move the hot code's cache positions */
 static bool idle_ram(uint16_t a) { return (a >= 0xC000 && a < 0xE000) || (a >= 0xFF80 && a != 0xFFFF); }
 
-/* cycles of one pass of the loop tgt..br (br = the branch back), 0 if not idle */
-static int idle_len(gb_t *g, uint16_t tgt, uint16_t br) {
+/* cycles of one pass of the loop tgt..br (br = the branch back), 0 if not
+ * idle; *src: where A is read from (0 fixed address, 1 HL, 2 DE, 3 BC) */
+static int idle_len(gb_t *g, uint16_t tgt, uint16_t br, int *src) {
     if (br >= 0x8000 || (tgt >> 12) != (br >> 12)) return 0;
     const uint8_t *page = g->rmap[tgt >> 12];
     if (!page) return 0;
     unsigned slot = (tgt ^ (tgt >> 3)) & 7;
-    if (idle_cache[slot].page == page && idle_cache[slot].pc == tgt) return idle_cache[slot].len;
+    if (idle_cache[slot].page == page && idle_cache[slot].pc == tgt) { *src = idle_cache[slot].src; return idle_cache[slot].len; }
     const uint8_t *m = page - (tgt & 0xF000);   /* m[addr] for addresses on this page */
     uint16_t a = tgt;
-    int len = 0;
+    int len = 0, from = 0;
     if (tgt != br) {   /* "jr @" alone is an idle loop too */
         /* A = a WRAM/HRAM byte */
         if (m[a] == 0xF0 && idle_ram((uint16_t)(0xFF00 | m[a + 1]))) { a += 2; len += 12; }
         else if (m[a] == 0xFA && idle_ram((uint16_t)(m[a + 1] | (m[a + 2] << 8)))) { a += 3; len += 16; }
+        else if (m[a] == 0x7E || m[a] == 0x1A || m[a] == 0x0A) {   /* ld a,[hl] / [de] / [bc] */
+            from = m[a] == 0x7E ? 1 : m[a] == 0x1A ? 2 : 3; a += 1; len += 8;
+        }
         else goto no;
         /* then up to 3 tests of A that set Z/C from A alone */
         for (int n = 0; n < 3 && a < br; n++) {
@@ -1791,7 +1796,9 @@ static int idle_len(gb_t *g, uint16_t tgt, uint16_t br) {
         if (a != br) goto no;
     }
     len += 12;   /* the branch back, taken */
-    idle_cache[slot].page = page; idle_cache[slot].pc = tgt; idle_cache[slot].len = (uint16_t)len;
+    idle_cache[slot].page = page; idle_cache[slot].pc = tgt;
+    idle_cache[slot].len = (uint8_t)len; idle_cache[slot].src = (uint8_t)from;
+    *src = from;
     return len;
 no:
     idle_cache[slot].page = page; idle_cache[slot].pc = tgt; idle_cache[slot].len = 0;
@@ -1804,9 +1811,13 @@ no:
  * interrupt handler between the load and the jump may have changed it), so
  * the first pass after an interrupt only arms the loop. Returns the new
  * cycle count, or -1 if this is no idle loop. */
-static __attribute__((noinline)) int32_t idle_skip(gb_t *g, uint16_t tgt, uint16_t br, int32_t pend) {
-    int l = idle_len(g, tgt, br);
+static __attribute__((noinline)) int32_t idle_skip(gb_t *g, uint16_t tgt, uint16_t br, int32_t pend,
+                                                   uint16_t hl, uint16_t de, uint16_t bc) {
+    int src = 0, l = idle_len(g, tgt, br, &src);
     if (!l) return -1;   /* the caller remembers it and stops asking */
+    /* through a register pair: only if it points to WRAM/HRAM right now (the
+     * pair does not change inside the loop) */
+    if (src && !idle_ram(src == 1 ? hl : src == 2 ? de : bc)) return pend;
     if (idle_armed != tgt) { idle_armed = tgt; return pend; }
     int32_t r = g->next_event - pend - 13;   /* passes must end before the event */
     if (r >= l) pend += r / l * l;

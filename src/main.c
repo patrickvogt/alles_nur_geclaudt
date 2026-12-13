@@ -324,17 +324,51 @@ static bool main_menu(void) {
 static uint16_t *last_frame;
 static int last_stride;
 
+/* Audio. Normally every AI buffer gets exactly the samples the emulator made.
+ * A game too heavy for the N64 runs slower than real time and makes fewer
+ * samples than the AI plays; padding the gaps sounds scratchy. Instead the
+ * samples there are get stretched over the buffer: the sound then slows
+ * down with the game, without clicks. */
+#define AUDIO_MAX_LEN 2048
+static int16_t stretch_in[(AUDIO_MAX_LEN + 1) * 2];
+static int16_t audio_last[2];       /* last sample played, for seamless stretching */
+static float audio_ratio = 1.0f;    /* smoothed share of a buffer the emulator delivers */
+
 static void feed_audio(void) {
     int len = audio_get_buffer_length();
+    if (len > AUDIO_MAX_LEN) len = AUDIO_MAX_LEN;   /* never: 32 kHz gives 640 */
     while (audio_can_write()) {
-        /* Wait for a whole buffer of samples while the AI still has some
-         * queued: padding a short buffer would put a gap into the sound. Pad
-         * only when the AI is about to run dry (emulation fell behind). */
-        if (gb_audio_available(&gb) < (uint32_t)len && audio_get_queued_buffers() > 2) break;
+        uint32_t avail = gb_audio_available(&gb);
+        if (avail >= (uint32_t)len) {
+            short *buf = audio_write_begin();
+            gb_audio_read(&gb, buf, (uint32_t)len);
+            audio_last[0] = buf[(len - 1) * 2]; audio_last[1] = buf[(len - 1) * 2 + 1];
+            audio_ratio = 1.0f;
+            audio_write_end();
+            continue;
+        }
+        /* not enough samples: wait while the AI still has some queued */
+        if (audio_get_queued_buffers() > 2) break;
+        /* the emulator fell behind: stretch n samples over the buffer, n
+         * following the emulator's (smoothed) speed */
+        audio_ratio = audio_ratio * 0.75f + 0.25f * (float)avail / (float)len;
+        uint32_t n = (uint32_t)(audio_ratio * (float)len);
+        if (n > avail) n = avail;
+        stretch_in[0] = audio_last[0]; stretch_in[1] = audio_last[1];
+        n = gb_audio_read(&gb, &stretch_in[2], n);
         short *buf = audio_write_begin();
-        uint32_t n = gb_audio_read(&gb, buf, (uint32_t)len);
-        short l = n ? buf[(n - 1) * 2] : 0, r = n ? buf[(n - 1) * 2 + 1] : 0;
-        for (int i = (int)n; i < len; i++) { buf[i * 2] = l; buf[i * 2 + 1] = r; }
+        /* point 0 is the last sample played, points 1..n the new ones */
+        uint32_t step = (n << 16) / (uint32_t)len;
+        for (int i = 0; i < len; i++) {
+            uint32_t x = (uint32_t)(i + 1) * step, k = x >> 16;
+            int32_t f = (int32_t)(x & 0xFFFF);
+            if (k >= n) { k = n; f = 0; }
+            for (int c = 0; c < 2; c++) {
+                int32_t a = stretch_in[k * 2 + c], b = f ? stretch_in[(k + 1) * 2 + c] : a;
+                buf[i * 2 + c] = (int16_t)(a + (int32_t)(((int64_t)(b - a) * f) >> 16));
+            }
+        }
+        audio_last[0] = buf[(len - 1) * 2]; audio_last[1] = buf[(len - 1) * 2 + 1];
         audio_write_end();
     }
 }

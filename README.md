@@ -135,6 +135,7 @@ sh sim/placement.sh cpu_instrs.gb      # try all positions for the emulator stat
 - The cartridge clock (RTC) is read but not written back.
 - No link cable, camera, rumble or infrared in the cartridge.
 - Instruction-level timing, not cycle-accurate: the vast majority of games run, some demos and graphics effects do not.
+- Very CPU-heavy GBC games in double speed (e.g. Das Geheimnis der Happy Hippo-Insel) need more than the N64 CPU has in some scenes. They run a bit slower there; the sound slows down with them instead of breaking up.
 - Use 'Save to cartridge' for battery RAM at your own risk!
 - only tested in the emulator 'ares'. Couldn't find my N64/TransferPak yet.
 
