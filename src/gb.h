@@ -107,6 +107,8 @@ typedef struct gb {
     bool stat_line;
     uint32_t lcd_off_clock;
     bool skip_render;
+    bool vram_lazy;      /* lines are drawn late: VRAM writes check render_due */
+    int32_t render_due;  /* CPU cycles after the last sync when the next line is drawn */
     uint16_t *fb;
     int fb_stride;       /* in pixels */
     uint16_t dmg_pal[4];

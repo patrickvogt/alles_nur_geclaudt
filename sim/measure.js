@@ -9,13 +9,16 @@ function perFrame(mode, n1, n2, withRom) {
   for (const k of ['insn', 'cycles', 'imiss', 'dmiss', 'dwb']) o[k] = (b[k] - a[k]) / (n2 - n1);
   return o;
 }
-const cpu = perFrame(1, 60, 360, true), full = perFrame(2, 60, 360, true);
+const cpu = perFrame(1, 60, 360, true), full = perFrame(2, 60, 360, true), fullSkip = perFrame(9, 60, 360, true);
+const scr = perFrame(8, 10, 70, true);   // drawing the ROM's own screen
 const rbg = perFrame(4, 10, 70), rw = perFrame(3, 10, 70), rc = perFrame(5, 10, 70);
 const apu = perFrame(6, 10, 70), pr = perFrame(7, 10, 70);
 
 // miss penalties in CPU cycles [D-miss, dirty writeback, I-miss]
 const S = { optimistic: [25, 15, 35], medium: [40, 25, 50], pessimistic: [55, 35, 70] };
 const C = (o, [d, w, i]) => o.cycles + o.dmiss * d + o.dwb * w + o.imiss * i;
+// a drawn frame costs more than its drawing: the PPU needs an event per line
+const drawExtra = s => Math.max(0, C(full, s) - C(fullSkip, s) - C(scr, s));
 const HZ = 93.75e6, BUS = 0.95;   // ~5% lost to RCP bus traffic (VI/AI DMA)
 // main.c renders straight into the VI framebuffer: no copy (set WITH_COPY=1 for the old path)
 const presentCost = process.env.WITH_COPY ? pr : { cycles: 0, dmiss: 0, dwb: 0, imiss: 0 };
@@ -23,6 +26,7 @@ const presentCost = process.env.WITH_COPY ? pr : { cycles: 0, dmiss: 0, dwb: 0, 
 console.log('Cost per GB frame (million cycles, medium assumption):');
 for (const [n, o] of Object.entries({ 'CPU 100% busy': cpu, 'Render BG only': rbg, 'Render worst DMG': rw, 'Render worst GBC': rc, 'Audio': apu, 'Present (copy)': pr }))
   console.log('  ' + n.padEnd(16), (C(o, S.medium) / 1e6).toFixed(3).padStart(6), ` (insn ${(o.insn / 1e6).toFixed(3)}M, D-miss ${Math.round(o.dmiss)})`);
+console.log('  ' + 'Drawn frame +'.padEnd(16), (drawExtra(S.medium) / 1e6).toFixed(3).padStart(6), ' (PPU events, at 100% CPU)');
 // scenarios: [CPU busy fraction (x2 for double speed), render workload]
 const sc = {
   'Worst case: cpu_instrs (100% CPU)': [1.0, rbg],
@@ -35,13 +39,13 @@ const GBFPS = 59.73;
 console.log('\nWithout frame skipping (every frame drawn), frames/s:');
 console.log('Scenario                              opt.  medium  pess.   (target 59.7)');
 for (const [n, [busy, rend]] of Object.entries(sc))
-  console.log(n.padEnd(36), ...Object.values(S).map(s => (HZ * BUS / (busy * C(cpu, s) + C(rend, s) + C(apu, s) + C(presentCost, s))).toFixed(1).padStart(6)));
+  console.log(n.padEnd(36), ...Object.values(S).map(s => (HZ * BUS / (busy * C(cpu, s) + C(rend, s) + busy * drawExtra(s) + C(apu, s) + C(presentCost, s))).toFixed(1).padStart(6)));
 
 console.log('\nWith adaptive frame skipping as in main.c (medium assumption):');
 console.log('Scenario                              game speed  displayed frames/s');
 for (const [n, [busy, rend]] of Object.entries(sc)) {
   const s = S.medium, B = HZ * BUS;
-  const logic = busy * C(cpu, s) + C(apu, s), draw = C(rend, s) + C(presentCost, s);
+  const logic = busy * C(cpu, s) + C(apu, s), draw = C(rend, s) + busy * drawExtra(s) + C(presentCost, s);
   let speed, shown;
   if (GBFPS * logic + GBFPS * draw <= B) { speed = 1; shown = GBFPS; }
   else if (GBFPS * logic + GBFPS / 4 * draw <= B) { speed = 1; shown = (B - GBFPS * logic) / draw; }

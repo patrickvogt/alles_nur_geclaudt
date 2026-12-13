@@ -7,6 +7,8 @@
  * as in the ROM (ROM_STACK below).
  *
  * modes: 1 cpu  2 full  3 render(worst, DMG)  4 renderbg  5 rendercgb(worst)  6 apu  7 present
+ *        8 render only (the ROM's screen after 60 frames)  9 full, frames skipped
+ * 2 - 9 - 8 = what drawing costs besides the drawing itself (PPU events)
  */
 #include <stddef.h>
 #include <stdint.h>
@@ -23,27 +25,7 @@ struct params {
 };
 __attribute__((section(".params"), used)) volatile struct params params = { 0x47424E43 };
 
-/* libc subset (word-wise like newlib's optimized versions) */
-void *memcpy(void *d, const void *s, size_t n) {
-    uint8_t *dp = d; const uint8_t *sp = s;
-    if ((((uintptr_t)dp | (uintptr_t)sp) & 7) == 0) {
-        while (n >= 32) {
-            uint64_t a = ((const uint64_t *)sp)[0], b = ((const uint64_t *)sp)[1];
-            uint64_t c = ((const uint64_t *)sp)[2], e = ((const uint64_t *)sp)[3];
-            ((uint64_t *)dp)[0] = a; ((uint64_t *)dp)[1] = b;
-            ((uint64_t *)dp)[2] = c; ((uint64_t *)dp)[3] = e;
-            dp += 32; sp += 32; n -= 32;
-        }
-        while (n >= 8) { *(uint64_t *)dp = *(const uint64_t *)sp; dp += 8; sp += 8; n -= 8; }
-    }
-    while (n--) *dp++ = *sp++;
-    return d;
-}
-void *memset(void *d, int c, size_t n) {
-    uint8_t *p = d;
-    while (n--) *p++ = (uint8_t)c;
-    return d;
-}
+/* memset/memcpy: newlib's own (linked from libc.a), as in the ROM */
 int memcmp(const void *a, const void *b, size_t n) {
     const uint8_t *x = a, *y = b;
     for (; n; n--, x++, y++) if (*x != *y) return *x - *y;
@@ -107,16 +89,24 @@ void bench_main(void) {
     int mode = (int)params.mode, frames = (int)params.frames;
     uint32_t steps = 0, halted = 0, cyc = 0;
 
-    if (mode == 1 || mode == 2) {
+    if (mode == 1 || mode == 2 || mode == 8 || mode == 9) {
         uint8_t *rom = (uint8_t *)(uintptr_t)params.rom_addr;
         uint32_t ss = gb_header_ram_size(rom);
         gb_init(&g, rom, params.romsize, ss ? sram_buf : NULL, ss);
-        gb_set_framebuffer(&g, mode == 2 ? fb : NULL, GB_W);
-        if (mode == 2) gb_set_audio(&g, 32000, ring, 4096);
-        g.skip_render = mode == 1;
-        for (int i = 0; i < frames; i++) {
+        gb_set_framebuffer(&g, mode == 1 ? NULL : fb, GB_W);
+        if (mode != 1) gb_set_audio(&g, 32000, ring, 4096);
+        g.skip_render = mode == 1 || mode == 9;
+        for (int i = 0; i < (mode == 8 ? 60 : frames); i++) {
             run_on_stack(gb_run_frame, &g, ROM_STACK);
             gb_audio_read(&g, abuf, 1024);
+        }
+        if (mode == 8) {
+            int wly = g.wly, ly = g.ly;
+            for (int i = 0; i < frames; i++) {
+                g.wly = 0;
+                for (int y = 0; y < GB_H; y++) { g.ly = y; gb_bench_render_line(&g); }
+            }
+            g.wly = wly; g.ly = ly;
         }
     } else if (mode >= 3 && mode <= 5) {
         stress_state(mode != 4, mode == 5);

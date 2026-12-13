@@ -26,7 +26,7 @@ printf '%6s %9s %9s %9s %9s %9s %9s\n' offset cpu dmg_spr dmg_bg gbc audio score
 off=0
 while [ $off -lt 8192 ]; do
     "$TC/mips64-elf-gcc" -march=vr4300 -mtune=vr4300 -mabi=o64 -O2 -G0 -DN64 -DGB_OFFSET=$off -ffreestanding -fno-pic -mno-abicalls -std=gnu17 -c bench_n64.c -o "$OUT/place.o"
-    "$TC/mips64-elf-gcc" -march=vr4300 -mabi=o64 -nostdlib -T bench.ld -o "$OUT/place.elf" "$OUT/place.o" ../build/gb.o -lgcc
+    "$TC/mips64-elf-gcc" -march=vr4300 -mabi=o64 -nostdlib -T bench.ld -o "$OUT/place.elf" "$OUT/place.o" ../build/gb.o -lc -lgcc
     "$TC/mips64-elf-objcopy" -O binary -j .params -j .text -j .rodata -j .data "$OUT/place.elf" "$OUT/place.bin"
     c1=$(cost "$OUT/place.bin" 1 30 90 "$ROM"); c3=$(cost "$OUT/place.bin" 3 5 15)
     c4=$(cost "$OUT/place.bin" 4 5 15); c5=$(cost "$OUT/place.bin" 5 5 15); c6=$(cost "$OUT/place.bin" 6 10 30)

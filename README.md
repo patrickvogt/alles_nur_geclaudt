@@ -111,11 +111,13 @@ The N64 CPU (93.75 MHz) is tight for a Game Boy emulator, so the emulator core i
 |-------------------------------------------|-----------:|-------------------:|
 | Game, CPU 30 % busy, simple graphics      | 100 %      | 60                 |
 | Game, CPU 50 %, heavy graphics            | 100 %      | 60                 |
-| GBC game, CPU 50 %, heavy graphics        | 100 %      | ~58                |
-| Constant CPU load (test program)          | 100 %      | ~57                |
-| GBC double speed, CPU 50 %                | 100 %      | ~26                |
+| GBC game, CPU 50 %, heavy graphics        | 100 %      | 60                 |
+| Constant CPU load (test program)          | 100 %      | 60                 |
+| GBC double speed, CPU 50 %                | 100 %      | ~35                |
 
 When time gets short, ANG skips drawing single frames; game logic and sound keep running at the original speed. On PAL TVs (50 Hz) about every sixth frame is dropped anyway.
+
+The emulator only stops the CPU emulation for graphics events that a game can notice right away (interrupts, VBlank, HDMA). Lines are drawn late, in batches: everything a line depends on brings the graphics up to date before it changes (IO registers, and VRAM/OAM writes once a line is due). This keeps the interpreter and the renderer from evicting each other from the instruction cache, and makes skipped frames much cheaper.
 
 The caches of the N64 are direct mapped: which code and data evict each other depends only on their addresses (modulo 16 KiB for instructions, 8 KiB for data). So ANG fixes these positions instead of leaving them to chance: the emulator's code and tables are aligned to the cache sizes, and the emulator state sits at a fixed offset (`GB_OFFSET` in `src/gb.h`) that was chosen by trying all positions in the simulator. The cache behaviour is then the same in every build, and the same in the simulator as on the console.
 

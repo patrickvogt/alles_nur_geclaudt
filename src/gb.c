@@ -164,8 +164,10 @@ static void update_map(gb_t *g) {
         g->rmap[4 + i] = g->rom + bx * 0x4000u + i * 0x1000u;
         g->wmap[i] = g->wmap[4 + i] = NULL;
     }
-    g->rmap[8] = g->wmap[8] = g->vram[g->vram_bank];
-    g->rmap[9] = g->wmap[9] = g->vram[g->vram_bank] + 0x1000;
+    g->rmap[8] = g->vram[g->vram_bank];
+    g->rmap[9] = g->vram[g->vram_bank] + 0x1000;
+    g->wmap[8] = g->vram_lazy ? NULL : g->vram[g->vram_bank];
+    g->wmap[9] = g->vram_lazy ? NULL : g->vram[g->vram_bank] + 0x1000;
 
     g->rmap[0xA] = g->rmap[0xB] = NULL;
     g->wmap[0xA] = g->wmap[0xB] = NULL;
@@ -200,9 +202,18 @@ static inline uint8_t rd(gb_t *g, uint16_t a) {
 
 static void wr_slow(gb_t *g, uint16_t a, uint8_t v) {
     if (a < 0x8000) { mbc_write(g, a, v); return; }
+    if (a < 0xA000) {   /* only while lines are drawn late (vram_lazy) */
+        if (g->pending >= g->render_due) gb_sync(g);
+        g->vram[g->vram_bank][a & 0x1FFF] = v;
+        return;
+    }
     if (a < 0xC000) { cart_ram_write(g, a, v); return; }
     if (a < 0xFE00) { g->wram[g->wram_bank][a & 0xFFF] = v; return; }
-    if (a < 0xFEA0) { g->oam[a - 0xFE00] = v; return; }
+    if (a < 0xFEA0) {
+        if (g->pending >= g->render_due) gb_sync(g);
+        g->oam[a - 0xFE00] = v;
+        return;
+    }
     if (a < 0xFF00) return;
     if (a < 0xFF80) { io_write(g, a & 0x7F, v); return; }
     if (a < 0xFFFF) { g->hram[a & 0x7F] = v; return; }
@@ -810,11 +821,46 @@ static void ppu_tick(gb_t *g, int dots) {
     }
 }
 
-/* dots until the PPU changes state (used to fast-forward HALT) */
+/* Dots until the next PPU state change that has to happen on time: one the
+ * CPU cannot see happen without syncing first. Every IO access syncs (so
+ * STAT and LY are always read up to date), so only these need an event:
+ * a STAT interrupt source (then every change), an HDMA block at mode 0,
+ * VBlank, and drawing the first line of a frame. The other lines are drawn
+ * late, in batches, by the next sync: everything they depend on syncs first
+ * when written (IO registers, and VRAM/OAM through render_due, see
+ * schedule). Keeps the interpreter and the renderer out of each other's
+ * cache. The rest is done in passing by the next ppu_tick. */
 static int ppu_dots_left(gb_t *g) {
     if (!(g->io[0x40] & 0x80)) return GB_CYCLES_PER_FRAME - (int)g->lcd_off_clock;
     static const int len[4] = {204, 456, 80, 172};
-    return len[g->ppu_mode] - g->ppu_clock;
+    if (g->io[0x41] & 0x68) return len[g->ppu_mode] - g->ppu_clock;
+    /* position in the line (mode 2: 0-79, mode 3: 80-251, mode 0: 252-455)
+     * and in the frame (70224 dots, VBlank from line 144) */
+    static const int base[4] = {252, 0, 0, 80};
+    int ly = g->ly, off = base[g->ppu_mode] + g->ppu_clock, pos = ly * 456 + off;
+    int to_frame = 154 * 456 - pos;
+    int ev = ly < 144 ? 144 * 456 - pos : to_frame + 144 * 456;   /* VBlank */
+#define AT_LINE_OFFSET(t) (ly < 144 && off < (t) ? (t) - off : ly < 143 ? 456 - off + (t) : to_frame + (t))
+    if (g->fb && !g->skip_render && ly >= 144 && to_frame + 80 < ev) ev = to_frame + 80;
+    if (g->hdma_len > 0) { int d = AT_LINE_OFFSET(252); if (d < ev) ev = d; }
+#undef AT_LINE_OFFSET
+    return ev;
+}
+
+/* CPU cycles until the next line is drawn (from the start of a visible line
+ * to its mode 3); VRAM/OAM writes after that sync first */
+static void render_schedule(gb_t *g) {
+    bool lazy = g->fb && !g->skip_render && (g->io[0x40] & 0x80) && g->ly < 144;
+    int32_t due = INT32_MAX;
+    if (lazy) {
+        static const int base[4] = {252, 0, 0, 80};
+        int off = base[g->ppu_mode] + g->ppu_clock;
+        if (off < 80) due = 80 - off;
+        else if (g->ly < 143) due = 456 - off + 80;
+        if (due != INT32_MAX && g->double_speed) due *= 2;
+    }
+    g->render_due = due;
+    if (lazy != g->vram_lazy) { g->vram_lazy = lazy; update_map(g); }
 }
 
 /* ======================================================================
@@ -1344,9 +1390,14 @@ static void cpu_run(gb_t *g) {
     case 0x10: /* STOP */
         PC++;
         if (g->cgb && (g->io[0x4D] & 1)) {
+            /* the cycles so far still count at the old speed */
+            g->pending = pend;
+            gb_sync(g);
             g->double_speed = !g->double_speed;
             g->io[0x4D] &= ~1;
             g->div = 0;
+            schedule(g);
+            CPU_RELOAD();
         }
         { cyc = 4; break; }
     case 0x11: SETDE(IMM16()); { cyc = 12; break; }
@@ -1560,6 +1611,7 @@ static void schedule(gb_t *g) {
     if (ev < 1) ev = 1;
     if (g->frame_done) ev = 0;   /* makes cpu_run return at once */
     g->next_event = ev;
+    render_schedule(g);
 }
 
 /* bring timer/PPU/APU/serial up to the CPU's current time */
@@ -1647,6 +1699,7 @@ void gb_reset(gb_t *g) {
     g->io[0x48] = 0xFF;
     g->io[0x49] = 0xFF;
     g->ppu_mode = 2;
+    g->render_due = INT32_MAX;
 
     g->apu_on = true;
     g->fs_timer = 8192;
