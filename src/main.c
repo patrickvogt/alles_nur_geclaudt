@@ -157,9 +157,10 @@ static void error_box(surface_t *s, int y, const char *title, const char *l1, co
  * reveals the dedication. Returns true while the code is being completed, so
  * the final B and A do not also trigger their normal menu actions. */
 static bool show_dedication;
-/* GBC games that also run on the Game Boy (header 0x143 = 0x80) can be
- * played as Game Boy games: no colours, but faster (no double speed) */
-static bool play_as_dmg;
+/* GBC games that also run on the Game Boy (header 0x143 = 0x80) start as
+ * Game Boy games (no colours, but faster: no double speed); Z starts them
+ * as Game Boy Color games */
+static bool play_as_gbc;
 
 static bool konami_step(joypad_buttons_t p) {
     enum { K_UP = 1, K_DOWN, K_LEFT, K_RIGHT, K_B, K_A };
@@ -214,7 +215,6 @@ static bool main_menu(void) {
         }
         if (p.b) { have_cart = false; err = 0; }
         bool dmg_ok = have_cart && cart.cgb && !cart.cgb_only;
-        if (dmg_ok && (p.d_left || p.d_right)) play_as_dmg = !play_as_dmg;
 
         surface_t *s = display_get();
         draw_title(s);
@@ -243,15 +243,14 @@ static bool main_menu(void) {
             graphics_draw_text(s, 40, y, buf); y += 10;
             snprintf(buf, sizeof buf, "ROM: %lu KiB  RAM: %lu KiB", (unsigned long)(cart.rom_size / 1024),
                      (unsigned long)(cart.ram_size / 1024));
-            graphics_draw_text(s, 40, y, buf); y += 10;
-            if (dmg_ok) {
-                graphics_set_color(C(255, 210, 80), 0);
-                graphics_draw_text(s, 40, y, play_as_dmg ? "Play as: < Game Boy (faster) >" : "Play as: < Game Boy Color >");
-                graphics_set_color(C(255, 255, 255), 0);
-            }
-            y += 10;
+            graphics_draw_text(s, 40, y, buf); y += 20;
             graphics_set_color(C(120, 255, 140), 0);
-            text_center(s, y, "START: Load game   B: Back");
+            if (dmg_ok) {
+                text_center(s, y, "START: Load as Game Boy (faster)");
+                text_center(s, y + 10, "Z: Load as Game Boy Color   B: Back");
+            } else {
+                text_center(s, y, "START: Load game   B: Back");
+            }
         } else if (searching) {
             text_center(s, y, "Searching for Transfer Pak ...");
         } else if (no_tpak) {
@@ -283,7 +282,8 @@ static bool main_menu(void) {
         graphics_set_color(C(255, 255, 255), 0);
         display_show(s);
 
-        if (have_cart && p.start) break;
+        if (have_cart && p.start) { play_as_gbc = false; break; }
+        if (dmg_ok && p.z) { play_as_gbc = true; break; }
     }
 
     /* ---- load ---- */
@@ -317,7 +317,7 @@ static bool main_menu(void) {
         }
     }
 
-    gb_set_dmg_mode(play_as_dmg && cart.cgb && !cart.cgb_only);
+    gb_set_dmg_mode(cart.cgb && !cart.cgb_only && !play_as_gbc);
     if (gb_init(&gb, rom, cart.rom_size, sram, cart.ram_size)) {
         snprintf(status_msg, sizeof status_msg, "Unsupported ROM header");
         return false;
