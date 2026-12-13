@@ -23,6 +23,9 @@ __asm__(".pushsection .text\n.balign 16384\n.popsection\n"
 #define IF    (g->io[0x0F])
 
 static void update_map(gb_t *g);
+/* the page cpu_run fetches opcodes from (see FETCH); update_map forgets it */
+static const uint8_t *fetch_mem;
+static uint16_t fetch_page = 0xFFFF;
 static void io_write(gb_t *g, uint8_t r, uint8_t v);
 static uint8_t io_read(gb_t *g, uint8_t r);
 static void apu_sync(gb_t *g);
@@ -151,6 +154,7 @@ static void mbc_write(gb_t *g, uint16_t a, uint8_t v) {
 }
 
 static void update_map(gb_t *g) {
+    fetch_page = 0xFFFF;
     uint32_t b0 = 0, bx = (uint32_t)g->rom_bank;
     if (g->mbc == MBC_1) {
         bx = ((uint32_t)g->rom_bank_hi << 5) | (uint32_t)g->rom_bank;
@@ -1155,6 +1159,20 @@ uint32_t gb_audio_read(gb_t *g, int16_t *dst, uint32_t frames) {
 #define SETBC(v) do { uint16_t v_ = (uint16_t)(v); B = v_ >> 8; C = (uint8_t)v_; } while (0)
 #define SETDE(v) do { uint16_t v_ = (uint16_t)(v); D = v_ >> 8; E = (uint8_t)v_; } while (0)
 #define SETHL(v) do { uint16_t v_ = (uint16_t)(v); H = v_ >> 8; L = (uint8_t)v_; } while (0)
+/* Opcodes: through the page the PC is on (fetch_mem[addr], fetch_page = its
+ * first address), saving the page-table lookup. Globals rather than locals
+ * and the page change in a function of its own: cpu_run has no registers to
+ * spare, and the compiler then keeps them where they were. */
+static __attribute__((noinline)) int fetch_miss(gb_t *g, uint16_t a) {
+    const uint8_t *p = g->rmap[a >> 12];
+    if (!p) return -1;   /* IO / HRAM page: through RD */
+    fetch_page = a & 0xF000;
+    fetch_mem = p - fetch_page;
+    return p[a & 0xFFF];
+}
+#define FETCH(a_) ({ uint16_t fa_ = (uint16_t)(a_); uint8_t fv_; \
+    if (__builtin_expect((fa_ & 0xF000) == fetch_page, 1)) fv_ = fetch_mem[fa_]; \
+    else { int fm_ = fetch_miss(g, fa_); fv_ = fm_ >= 0 ? (uint8_t)fm_ : RD(fa_); } fv_; })
 #define IMM8() RD(PC++)
 #define IMM16() ({ uint16_t lo_ = RD(PC); uint16_t hi_ = RD(PC + 1); PC += 2; (uint16_t)(lo_ | (hi_ << 8)); })
 #define PUSH(v) do { uint16_t pv_ = (uint16_t)(v); SP--; WR(SP, pv_ >> 8); SP--; WR(SP, pv_); } while (0)
@@ -1210,6 +1228,7 @@ uint32_t gb_audio_read(gb_t *g, int16_t *dst, uint32_t frames) {
 static struct { const uint8_t *page; uint16_t pc; uint8_t len, src; } idle_cache[8];
 
 static uint16_t idle_armed = 0xFFFF;   /* loop whose last pass ran without an interrupt */
+static uint16_t no_idle = 0xFFFF;      /* last jump target found not to be an idle loop */
 
 static int32_t idle_skip(gb_t *g, uint16_t tgt, uint16_t br, int32_t pend, uint16_t hl, uint16_t de, uint16_t bc);
 
@@ -1223,7 +1242,7 @@ static void cpu_run(gb_t *g) {
     uint16_t SP = g->sp, PC = g->pc;
     int32_t pend = g->pending;
     bool chk = true;
-    uint16_t no_idle = 0xFFFF;   /* last jump target found not to be an idle loop */
+    no_idle = 0xFFFF;
     idle_armed = 0xFFFF;
     while (pend < g->next_event) {
         int cyc;
@@ -1259,7 +1278,7 @@ static void cpu_run(gb_t *g) {
             /* HALT bug: the byte after HALT is read twice */
             if (g->halt_bug) { g->halt_bug = false; op = RD(PC); goto exec; }
         }
-        op = RD(PC);
+        op = FETCH(PC);
         PC++;
     exec:;
         uint16_t t;
@@ -1585,12 +1604,15 @@ static void cpu_run(gb_t *g) {
     case 0xE7: case 0xEF: case 0xF7: case 0xFF:
         PUSH(PC); PC = op & 0x38; { cyc = 16; break; }
 
-    default: /* illegal opcode: lock up like real hardware */
+    case 0xD3: case 0xDB: case 0xDD: case 0xE3: case 0xE4: case 0xEB:
+    case 0xEC: case 0xED: case 0xF4: case 0xFC: case 0xFD:
+        /* illegal opcode: lock up like real hardware */
         PC--;
         g->halted = true;
         g->ime = false;
         chk = true;
         { cyc = 4; break; }
+    default: __builtin_unreachable();   /* all 256 opcodes have a case: no range check */
         }
         pend += cyc;
     }
