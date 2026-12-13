@@ -17,7 +17,9 @@
 #define AUDIO_RATE 32000
 #define RING_FRAMES 4096
 
-static gb_t gb;
+/* fixed cache placement, see GB_PLACED in gb.h */
+static GB_PLACED(gb_slot);
+#define gb (gb_slot.g)
 static cart_info_t cart;
 static uint8_t *rom, *sram;
 static uint16_t gbfb[GB_W * GB_H] __attribute__((aligned(16)));

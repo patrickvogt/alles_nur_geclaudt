@@ -5,6 +5,15 @@
 #include "gb.h"
 #include <string.h>
 
+/* Fixed cache placement (see GB_ALIGN in gb.h): the Makefile builds gb.o
+ * with one .text and one .rodata section; aligning them to the I-cache
+ * (16 KiB) and D-cache (8 KiB) size fixes the cache index of every function
+ * and of the opcode jump table, independent of the rest of the program. */
+#if defined(N64)
+__asm__(".pushsection .text\n.balign 16384\n.popsection\n"
+        ".pushsection .rodata\n.balign 8192\n.popsection");
+#endif
+
 #define FZ 0x80
 #define FN 0x40
 #define FH 0x20
@@ -403,19 +412,16 @@ static void stat_update(gb_t *g) {
 
 /* bit-interleave tables: tile row bytes -> 8 packed 2-bit pixels.
  * pixel px (0 = leftmost) ends up in bits (15-2px):(14-2px). */
-static uint16_t ilv[256], ilv_flip[256];
-
-static void init_tables(void) {
-    if (ilv[1]) return;
+static void init_tables(gb_t *g) {
     for (int v = 0; v < 256; v++) {
         uint16_t a = 0, b = 0;
         for (int i = 0; i < 8; i++) if (v & (1 << i)) { a |= (uint16_t)(1 << (2 * i)); b |= (uint16_t)(1 << (2 * (7 - i))); }
-        ilv[v] = a; ilv_flip[v] = b;
+        g->ilv[v] = a; g->ilv_flip[v] = b;
     }
 }
 
-static inline uint32_t tile_pattern(uint8_t lo, uint8_t hi, bool flip) {
-    return flip ? (uint32_t)(ilv_flip[lo] | (ilv_flip[hi] << 1)) : (uint32_t)(ilv[lo] | (ilv[hi] << 1));
+static inline uint32_t tile_pattern(const gb_t *g, uint8_t lo, uint8_t hi, bool flip) {
+    return flip ? (uint32_t)(g->ilv_flip[lo] | (g->ilv_flip[hi] << 1)) : (uint32_t)(g->ilv[lo] | (g->ilv[hi] << 1));
 }
 
 #if defined(N64)
@@ -434,7 +440,97 @@ static inline void cache_create_row(uint16_t *out) { (void)out; }
 #define PX(k) out[x + (k)] = pal[(pat >> (14 - 2 * (k))) & 3]
 #define BGI(k) lb[x + (k)] = (uint8_t)(((pat >> (14 - 2 * (k))) & 3) | prio)
 
+/* DMG background/window: one palette and no per-tile attributes, so two
+ * pixels can be looked up and stored at once (pal2: 4-bit pixel pair ->
+ * 32-bit word). The pixels of the tiles are a stream of 2-bit indices in q;
+ * qn says how many of them (the lowest 2*qn bits) are still to be drawn.
+ * Full tiles are drawn with constant shifts: qn is 0 (tile starts at an
+ * even x) or 1 (one pixel of the previous tile is still pending). */
+typedef uint32_t u32_alias __attribute__((may_alias));
+/* filled right away: skip -ftrivial-auto-var-init (libdragon sets =pattern) */
+#if defined(__GNUC__) && __GNUC__ >= 12
+#define UNINIT __attribute__((uninitialized))
+#else
+#define UNINIT
+#endif
+typedef uint16_t u16_alias __attribute__((may_alias));
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+#define PAIR(left, right, bits) (((uint32_t)(left) << (bits)) | (right))
+#else
+#define PAIR(left, right, bits) (((uint32_t)(right) << (bits)) | (left))
+#endif
+
+static void draw_tiles_dmg(gb_t *g, uint16_t *restrict out, int x, int x1, uint16_t map, int sx, int sy, bool need_bg) {
+    bool unsigned_idx = g->io[0x40] & 0x10;
+    const uint8_t *maprow = &g->vram[0][map + ((sy >> 3) & 31) * 32];
+    const uint8_t *trow = &g->vram[0][(sy & 7) * 2];
+    uint8_t *restrict lb = g->line_bg;
+    /* BG index pairs for line_bg (DMG has no BG priority bit) */
+    static const uint16_t lb2[16] = {
+        PAIR(0,0,8), PAIR(0,1,8), PAIR(0,2,8), PAIR(0,3,8), PAIR(1,0,8), PAIR(1,1,8), PAIR(1,2,8), PAIR(1,3,8),
+        PAIR(2,0,8), PAIR(2,1,8), PAIR(2,2,8), PAIR(2,3,8), PAIR(3,0,8), PAIR(3,1,8), PAIR(3,2,8), PAIR(3,3,8),
+    };
+    uint16_t pal[4] UNINIT;
+    uint8_t bgp = g->io[0x47];
+    for (int i = 0; i < 4; i++) pal[i] = g->dmg_pal[(bgp >> (i * 2)) & 3];
+    /* the pair table only changes with BGP or the frontend's palette */
+    uint32_t *pal2 = g->bg_pal2;
+    if (pal2[0] != PAIR(pal[0], pal[0], 16) || pal2[5] != PAIR(pal[1], pal[1], 16) ||
+        pal2[10] != PAIR(pal[2], pal[2], 16) || pal2[15] != PAIR(pal[3], pal[3], 16))
+        for (int i = 0; i < 16; i++) pal2[i] = PAIR(pal[i >> 2], pal[i & 3], 16);
+    int tx = (sx >> 3) & 31;
+#define NEXT_PAT() ({ uint8_t t_ = maprow[tx]; tx = (tx + 1) & 31; \
+    const uint8_t *tb_ = trow + (unsigned_idx ? t_ * 16 : 0x1000 + (int8_t)t_ * 16); \
+    (uint32_t)(g->ilv[tb_[0]] | (g->ilv[tb_[1]] << 1)); })
+#define EMIT1() do { unsigned ci_ = (q >> (2 * --qn)) & 3; out[x] = pal[ci_]; \
+    if (need_bg) lb[x] = (uint8_t)ci_; \
+    x++; } while (0)
+
+    /* first (partial) tile: draw pixel by pixel until x is even, keeping
+     * one pixel back if the next tile would otherwise start at an odd x */
+    uint32_t q = NEXT_PAT();
+    int qn = 8 - (sx & 7);
+    int keep = (x + qn) & 1;
+    while (qn > keep && x < x1) EMIT1();
+    /* full tiles, two pixels per store */
+    if (qn) {
+        while (x + 8 <= x1) {
+            q = (q << 16) | NEXT_PAT();
+            u32_alias *o = (u32_alias *)&out[x];
+            o[0] = pal2[(q >> 14) & 15]; o[1] = pal2[(q >> 10) & 15];
+            o[2] = pal2[(q >> 6) & 15];  o[3] = pal2[(q >> 2) & 15];
+            if (need_bg) {
+                u16_alias *b = (u16_alias *)&lb[x];
+                b[0] = lb2[(q >> 14) & 15]; b[1] = lb2[(q >> 10) & 15];
+                b[2] = lb2[(q >> 6) & 15];  b[3] = lb2[(q >> 2) & 15];
+            }
+            x += 8;
+        }
+    } else {
+        while (x + 8 <= x1) {
+            q = NEXT_PAT();
+            u32_alias *o = (u32_alias *)&out[x];
+            o[0] = pal2[(q >> 12) & 15]; o[1] = pal2[(q >> 8) & 15];
+            o[2] = pal2[(q >> 4) & 15];  o[3] = pal2[q & 15];
+            if (need_bg) {
+                u16_alias *b = (u16_alias *)&lb[x];
+                b[0] = lb2[(q >> 12) & 15]; b[1] = lb2[(q >> 8) & 15];
+                b[2] = lb2[(q >> 4) & 15];  b[3] = lb2[q & 15];
+            }
+            x += 8;
+        }
+    }
+    /* rest of the line */
+    while (x < x1) {
+        if (!qn) { q = NEXT_PAT(); qn = 8; }
+        EMIT1();
+    }
+#undef NEXT_PAT
+#undef EMIT1
+}
+
 static void draw_tiles(gb_t *g, uint16_t *restrict out, int x, int x1, uint16_t map, int sx, int sy, bool need_bg) {
+    if (!g->cgb && !((uintptr_t)out & 3)) { draw_tiles_dmg(g, out, x, x1, map, sx, sy, need_bg); return; }
     uint8_t lcdc = g->io[0x40];
     bool unsigned_idx = lcdc & 0x10;
     int fy = sy & 7;
@@ -453,7 +549,7 @@ static void draw_tiles(gb_t *g, uint16_t *restrict out, int x, int x1, uint16_t 
         int row = (attr & 0x40) ? 7 - fy : fy;
         uint16_t taddr = unsigned_idx ? tile * 16 : (uint16_t)(0x1000 + (int8_t)tile * 16);
         const uint8_t *tb = &g->vram[(attr >> 3) & 1][taddr + row * 2];
-        uint32_t pat = tile_pattern(tb[0], tb[1], attr & 0x20);
+        uint32_t pat = tile_pattern(g, tb[0], tb[1], attr & 0x20);
         const uint16_t *restrict pal = g->cgb ? &g->bgcol[(attr & 7) * 4] : dmgpal;
         uint8_t prio = attr & 0x80;
         int px = sx & 7, n = 8 - px;
@@ -542,7 +638,7 @@ static void render_line(gb_t *g) {
         int bank = g->cgb ? (attr >> 3) & 1 : 0;
         const uint8_t *tb = &g->vram[bank][tile * 16 + row * 2];
         if (!(tb[0] | tb[1])) continue;   /* fully transparent row */
-        uint32_t pat = tile_pattern(tb[0], tb[1], attr & 0x20);
+        uint32_t pat = tile_pattern(g, tb[0], tb[1], attr & 0x20);
         const uint16_t *restrict pal = g->cgb ? &g->objcol[(attr & 7) * 4] : obp[(attr >> 4) & 1];
         /* sprite pixel hidden when BG colour != 0 and (bg & pm) != 0:
          * pm = 0xFF if this sprite is behind BG, 0x80 = CGB per-tile BG priority
@@ -755,8 +851,6 @@ static inline __attribute__((always_inline)) int chan_out(gb_t *g, int n) {
     return v * 2 - 15;
 }
 
-static int32_t hp_l, hp_r;
-
 static void apu_emit(gb_t *g) {
     int l = 0, r = 0;
     if (g->apu_on) {
@@ -772,9 +866,9 @@ static void apu_emit(gb_t *g) {
     }
     /* scale to ~int16 and remove DC with a simple high-pass filter */
     int32_t il = l * 60 << 8, ir = r * 60 << 8;
-    int32_t ol = il - hp_l, or_ = ir - hp_r;
-    hp_l = il - ((ol * 255) >> 8);
-    hp_r = ir - ((or_ * 255) >> 8);
+    int32_t ol = il - g->hp_l, or_ = ir - g->hp_r;
+    g->hp_l = il - ((ol * 255) >> 8);
+    g->hp_r = ir - ((or_ * 255) >> 8);
     ol >>= 8; or_ >>= 8;
     ol = ol > 32767 ? 32767 : ol < -32768 ? -32768 : ol;
     or_ = or_ > 32767 ? 32767 : or_ < -32768 ? -32768 : or_;
@@ -1398,6 +1492,10 @@ void gb_run_frame(gb_t *g) {
     apu_sync(g);
 }
 
+void gb_bench_render_line(gb_t *g) { render_line(g); }
+void gb_bench_apu_write(gb_t *g, uint8_t reg, uint8_t v) { apu_write(g, reg, v); }
+void gb_bench_apu_sync(gb_t *g) { apu_sync(g); }
+
 void gb_set_framebuffer(gb_t *g, uint16_t *fb, int stride) { g->fb = fb; g->fb_stride = stride; }
 
 void gb_set_audio(gb_t *g, uint32_t rate, int16_t *ring, uint32_t frames) {
@@ -1467,7 +1565,7 @@ void gb_reset(gb_t *g) {
     g->dmg_pal[2] = gb_rgb(6, 13, 10);
     g->dmg_pal[3] = gb_rgb(1, 3, 4);
 
-    init_tables();
+    init_tables(g);
     audio_timing(g);
     update_map(g);
 }

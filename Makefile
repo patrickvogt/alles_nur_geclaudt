@@ -11,6 +11,11 @@ all: alles_nur_geclaudt.z64
 
 OBJS = $(BUILD_DIR)/main.o $(BUILD_DIR)/gb.o $(BUILD_DIR)/cart.o
 
+# one .text/.rodata section for the emulator core, so gb.c can align it to
+# the cache sizes (fixed cache layout, see gb.h); the simulator in sim/ runs
+# this very object file
+$(BUILD_DIR)/gb.o: CFLAGS += -fno-function-sections -fno-data-sections -fno-toplevel-reorder
+
 alles_nur_geclaudt.z64: N64_ROM_TITLE = "ALLES NUR GECLAUDT"
 $(BUILD_DIR)/alles_nur_geclaudt.elf: $(OBJS)
 

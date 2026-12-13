@@ -187,6 +187,7 @@ case "$cmd" in
         log "done: alles_nur_geclaudt.z64" ;;
     sim)
         log "building the VR4300 simulator and benchmark"
+        make -j"$JOBS"   # builds build/gb.o with the ROM's flags: the benchmark runs it
         OUT="$ROOT/build/sim" TC="$N64_INST/bin" sh sim/build.sh
         fix_owner build
         log "done: build/sim  (run: node sim/measure.js build/sim/vr4300sim build/sim/bench.bin <cpu_instrs.gb>)" ;;

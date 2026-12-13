@@ -1,8 +1,10 @@
 /*
- * bench_n64.c - freestanding build of the benchmark for the VR4300 simulator.
- * Compiled with the real libdragon N64 compiler and flags
- * (-march=vr4300 -mabi=o64 -O2), so the simulated machine code is the same
- * code the N64 ROM runs.
+ * bench_n64.c - freestanding benchmark driver for the VR4300 simulator.
+ * It is linked with the ROM build's own build/gb.o, so the simulated machine
+ * code is exactly the code the N64 ROM runs, at the same cache positions:
+ * gb.o aligns itself to the cache sizes, g is placed like in main.c
+ * (GB_PLACED), and gb_run_frame runs on a stack at the same cache position
+ * as in the ROM (ROM_STACK below).
  *
  * modes: 1 cpu  2 full  3 render(worst, DMG)  4 renderbg  5 rendercgb(worst)  6 apu  7 present
  */
@@ -13,7 +15,7 @@ void *memcpy(void *d, const void *s, size_t n);
 void *memset(void *d, int c, size_t n);
 int memcmp(const void *a, const void *b, size_t n);
 
-#include "../src/gb.c"
+#include "../src/gb.h"
 
 struct params {
     uint32_t magic, mode, frames, romsize, rom_addr, out0, out1, out2;
@@ -48,7 +50,33 @@ int memcmp(const void *a, const void *b, size_t n) {
     return 0;
 }
 
-static gb_t g;
+static GB_PLACED(g_slot);
+#define g (g_slot.g)
+
+/* Stack pointer at the call of gb_run_frame in the ROM: libdragon's IPL3
+ * starts main with sp = end of RDRAM - 0x10, and main (run_game is inlined)
+ * has a 640 byte frame. Only the position modulo 8 KiB (D-cache) matters.
+ * Update this when the frame of main changes (see build/rom_dis.txt). */
+#define ROM_STACK (0x80800000u - 0x10 - 640)
+void run_on_stack(void (*fn)(gb_t *), gb_t *arg, uint32_t sp);
+__asm__(
+    ".text\n"
+    ".set noreorder\n"
+    ".globl run_on_stack\n"
+    "run_on_stack:\n"
+    "  move $t0, $sp\n"
+    "  addiu $a2, $a2, -16\n"
+    "  sd $ra, 8($a2)\n"
+    "  sd $t0, 0($a2)\n"
+    "  move $sp, $a2\n"
+    "  move $t9, $a0\n"
+    "  jalr $t9\n"
+    "  move $a0, $a1\n"
+    "  ld $ra, 8($sp)\n"
+    "  ld $t0, 0($sp)\n"
+    "  jr $ra\n"
+    "  move $sp, $t0\n"
+    ".set reorder\n");
 static uint16_t fb[GB_W * GB_H] __attribute__((aligned(16)));
 static uint16_t vifb[GB_W * GB_H] __attribute__((aligned(16)));
 static int16_t ring[4096 * 2];
@@ -87,14 +115,14 @@ void bench_main(void) {
         if (mode == 2) gb_set_audio(&g, 32000, ring, 4096);
         g.skip_render = mode == 1;
         for (int i = 0; i < frames; i++) {
-            gb_run_frame(&g);
+            run_on_stack(gb_run_frame, &g, ROM_STACK);
             gb_audio_read(&g, abuf, 1024);
         }
     } else if (mode >= 3 && mode <= 5) {
         stress_state(mode != 4, mode == 5);
         for (int i = 0; i < frames; i++) {
             g.wly = 0;
-            for (int y = 0; y < GB_H; y++) { g.ly = y; render_line(&g); }
+            for (int y = 0; y < GB_H; y++) { g.ly = y; gb_bench_render_line(&g); }
         }
     } else if (mode == 6) {
         stress_state(0, 0);
@@ -106,11 +134,11 @@ void bench_main(void) {
             {0x1A,0x80},{0x1C,0x20},{0x1D,0x00},{0x1E,0x85},
             {0x21,0xF0},{0x22,0x31},{0x23,0x80},
         };
-        for (unsigned i = 0; i < sizeof regs / 2; i++) apu_write(&g, regs[i][0], regs[i][1]);
+        for (unsigned i = 0; i < sizeof regs / 2; i++) gb_bench_apu_write(&g, regs[i][0], regs[i][1]);
         for (int i = 0; i < 16; i++) g.wave[i] = (uint8_t)(i * 17);
         for (int i = 0; i < frames; i++) {
             g.apu_pending += GB_CYCLES_PER_FRAME;
-            apu_sync(&g);
+            gb_bench_apu_sync(&g);
             gb_audio_read(&g, abuf, 1024);
         }
     } else if (mode == 7) {
@@ -131,6 +159,7 @@ __asm__(
     ".globl _start\n"
     ".set noreorder\n"
     "_start:\n"
+    "  la $gp, _gp\n"
     "  jal bench_main\n"
     "  nop\n"
     "  break\n"

@@ -105,22 +105,25 @@ build.sh         build script
 
 ## Performance
 
-The N64 CPU (93.75 MHz) is tight for a Game Boy emulator, so the emulator core is optimized for the N64's caches. `sim/` contains a simulator of the VR4300 (instruction and data cache, pipeline stalls) that runs the emulator core compiled with the N64 compiler and the same flags as the ROM. Estimates with a medium assumption for memory latency:
+The N64 CPU (93.75 MHz) is tight for a Game Boy emulator, so the emulator core is optimized for the N64's caches. `sim/` contains a simulator of the VR4300 (instruction and data cache, pipeline stalls) that runs the ROM build's own emulator object (`build/gb.o`). Estimates with a medium assumption for memory latency:
 
 | Scenario                                  | Game speed | Displayed frames/s |
 |-------------------------------------------|-----------:|-------------------:|
 | Game, CPU 30 % busy, simple graphics      | 100 %      | 60                 |
-| Game, CPU 50 %, heavy graphics            | 100 %      | ~45                |
-| GBC game, CPU 50 %, heavy graphics        | 100 %      | ~43                |
-| Constant CPU load (test program)          | 100 %      | ~37                |
-| GBC double speed, CPU 50 %                | 100 %      | ~18                |
+| Game, CPU 50 %, heavy graphics            | 100 %      | 60                 |
+| GBC game, CPU 50 %, heavy graphics        | 100 %      | ~51                |
+| Constant CPU load (test program)          | 100 %      | ~50                |
+| GBC double speed, CPU 50 %                | 100 %      | ~21                |
 
 When time gets short, ANG skips drawing single frames; game logic and sound keep running at the original speed. On PAL TVs (50 Hz) about every sixth frame is dropped anyway.
+
+The caches of the N64 are direct mapped: which code and data evict each other depends only on their addresses (modulo 16 KiB for instructions, 8 KiB for data). So ANG fixes these positions instead of leaving them to chance: the emulator's code and tables are aligned to the cache sizes, and the emulator state sits at a fixed offset (`GB_OFFSET` in `src/gb.h`) that was chosen by trying all positions in the simulator. The cache behaviour is then the same in every build, and the same in the simulator as on the console.
 
 To measure (on Linux or in Docker, needs Node.js):
 ```sh
 ./build.sh sim
 node sim/measure.js build/sim/vr4300sim build/sim/bench.bin cpu_instrs.gb
+sh sim/placement.sh cpu_instrs.gb      # try all positions for the emulator state
 ```
 
 ## Limitations

@@ -70,6 +70,7 @@ typedef struct gb {
     uint8_t *wmap[16];
     uint8_t io[0x80];
     uint8_t hram[0x80];
+    uint8_t oam[0xA0];   /* scanned on every visible line */
 
     /* ---- memory ---- */
     uint8_t *rom;
@@ -109,7 +110,11 @@ typedef struct gb {
     uint16_t *fb;
     int fb_stride;       /* in pixels */
     uint16_t dmg_pal[4];
-    uint8_t line_bg[GB_W]; /* bg color index | 0x80 if BG has priority (CGB) */
+    uint32_t bg_pal2[16];  /* DMG: two pixels per 32-bit store (see draw_tiles_dmg) */
+    /* tile row bytes -> 8 packed 2-bit pixels (normal / x-flipped); kept
+     * here instead of as globals so that their cache position is fixed */
+    uint16_t ilv[256], ilv_flip[256];
+    uint8_t line_bg[GB_W] __attribute__((aligned(4))); /* bg color index | 0x80 if BG has priority (CGB) */
 
     /* ---- APU ---- */
     gb_chan_t ch[4];
@@ -123,19 +128,33 @@ typedef struct gb {
     int16_t *abuf;          /* interleaved stereo ring buffer */
     uint32_t abuf_len;      /* in stereo frames, power of two */
     volatile uint32_t abuf_w, abuf_r;
+    int32_t hp_l, hp_r;     /* DC-removal filter state */
 
     /* ---- input / misc ---- */
     uint8_t keys, prev_keys;
     void (*serial_cb)(struct gb *g, uint8_t byte);
 
     /* ---- cold: big memories ---- */
-    uint8_t oam[0xA0];
     /* +1 KiB gap: with banks exactly 8 KiB apart, tile map and CGB attribute
      * map (and both tile banks) would share D-cache lines and evict each
      * other on every tile (about -20 % render time for GBC games) */
     uint8_t vram[2][0x2000 + 0x400];
     uint8_t wram[8][0x1000];
 } gb_t;
+
+/* The N64 caches are direct mapped (D-cache 8 KiB, I-cache 16 KiB), so
+ * which data evict each other depends on their addresses modulo the cache
+ * size. The frontend places gb_t at a fixed offset from an 8 KiB boundary
+ * (GB_PLACED) and gb.c aligns its code and constant data to the cache sizes:
+ * the cache layout of the emulator is then the same in every build and in
+ * the VR4300 simulator. GB_OFFSET was chosen with sim/placement.sh. */
+#define GB_ALIGN 8192
+#ifndef GB_OFFSET
+#define GB_OFFSET 3328   /* best of all positions in 256-byte steps (3072-3840 all good) */
+#endif
+/* declares a placed gb_t: "static GB_PLACED(slot);", then use slot.g */
+#define GB_PLACED(name) \
+    struct { uint8_t pad[GB_OFFSET]; gb_t g; } name __attribute__((aligned(GB_ALIGN)))
 
 /* rom/sram buffers are owned by caller. sram may be NULL if size 0. */
 int  gb_init(gb_t *g, uint8_t *rom, uint32_t rom_size, uint8_t *sram, uint32_t sram_size);
@@ -145,6 +164,11 @@ void gb_set_audio(gb_t *g, uint32_t sample_rate, int16_t *ring, uint32_t ring_fr
 void gb_run_frame(gb_t *g);
 uint32_t gb_audio_available(gb_t *g);
 uint32_t gb_audio_read(gb_t *g, int16_t *dst, uint32_t frames);
+
+/* single steps for the VR4300 benchmark (sim/bench_n64.c) */
+void gb_bench_render_line(gb_t *g);
+void gb_bench_apu_write(gb_t *g, uint8_t reg, uint8_t v);
+void gb_bench_apu_sync(gb_t *g);
 
 /* Cartridge header helpers */
 uint32_t gb_header_rom_size(const uint8_t *hdr0);   /* pass pointer to ROM offset 0 */
