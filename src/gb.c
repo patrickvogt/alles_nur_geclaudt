@@ -697,11 +697,13 @@ static void render_line(gb_t *g) {
     int idx[10] UNINIT, n = 0;
     int h = (lcdc & 4) ? 16 : 8;
     if (lcdc & 2) {
-        const uint8_t *o = g->oam;
-        for (int i = 0; i < 40 && n < 10; i++, o += 4) {
-            int y = o[0] - 16;
-            if (ly >= y && ly < y + h) idx[n++] = i;
-        }
+        /* sprite top y = o[0] - 16; on this line if y <= ly < y + h */
+        unsigned l16 = (unsigned)ly + 16;
+        for (const uint8_t *o = g->oam; o < g->oam + 160; o += 4)
+            if (__builtin_expect(l16 - o[0] < (unsigned)h, 0)) {
+                idx[n++] = (int)(o - g->oam) >> 2;
+                if (n == 10) break;
+            }
     }
 
     if (g->cgb || (lcdc & 1)) {
@@ -781,6 +783,8 @@ static void render_line(gb_t *g) {
     }
 }
 
+/* keeps the code from here on where it was before render_line shrank */
+TEXT_AT(12448);
 static void ppu_tick(gb_t *g, int dots) {
     if (!(g->io[0x40] & 0x80)) {
         g->lcd_off_clock += dots;
