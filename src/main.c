@@ -13,7 +13,7 @@
 #include "gb.h"
 #include "cart.h"
 
-#define ANG_VERSION "v0.314"
+#define ANG_VERSION "v0.3141"
 #ifndef ANG_AUDIO_RATE
 #define ANG_AUDIO_RATE 32000   /* 22050 with ./build.sh --audio-rate-low */
 #endif
@@ -157,9 +157,9 @@ static void error_box(surface_t *s, int y, const char *title, const char *l1, co
  * reveals the dedication. Returns true while the code is being completed, so
  * the final B and A do not also trigger their normal menu actions. */
 static bool show_dedication;
-/* GBC games that also run on the Game Boy (header 0x143 = 0x80) start as
- * Game Boy games (no colours, but faster: no double speed); Z starts them
- * as Game Boy Color games */
+/* GBC games that also run on the Game Boy (header 0x143 = 0x80): once the
+ * header is read, A (or START) starts them as Game Boy Color games, Z as
+ * Game Boy games (no colours, but faster: no double speed) */
 static bool play_as_gbc;
 
 static bool konami_step(joypad_buttons_t p) {
@@ -205,6 +205,8 @@ static bool main_menu(void) {
             last_logged = shown_err;
         }
 
+        /* combo cartridge already read: A starts it in colour */
+        if (p.a && have_cart && cart.cgb && !cart.cgb_only) { play_as_gbc = true; break; }
         if (p.a) {
             err = cart_open(port, &cart);
             have_cart = err == 0;
@@ -246,8 +248,8 @@ static bool main_menu(void) {
             graphics_draw_text(s, 40, y, buf); y += 20;
             graphics_set_color(C(120, 255, 140), 0);
             if (dmg_ok) {
-                text_center(s, y, "START: Load as Game Boy (faster)");
-                text_center(s, y + 10, "Z: Load as Game Boy Color   B: Back");
+                text_center(s, y, "A: Load as Game Boy Color");
+                text_center(s, y + 10, "Z: Load as Game Boy (faster)   B: Back");
             } else {
                 text_center(s, y, "START: Load game   B: Back");
             }
@@ -282,8 +284,8 @@ static bool main_menu(void) {
         graphics_set_color(C(255, 255, 255), 0);
         display_show(s);
 
-        if (have_cart && p.start) { play_as_gbc = false; break; }
-        if (dmg_ok && p.z) { play_as_gbc = true; break; }
+        if (have_cart && p.start) { play_as_gbc = true; break; }
+        if (dmg_ok && p.z) { play_as_gbc = false; break; }
     }
 
     /* ---- load ---- */

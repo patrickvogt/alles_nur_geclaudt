@@ -5,17 +5,19 @@ Tester: Soy
 
 (who cares for Riemann, RSA-2048 or P?=NP, the really important stuff is to unlock our obscure childchood accessoiries for our obscure gaming consoles - thats what AI was made for)
 
-**Version 0.314**
+**Version 0.3141**
 
 An N64 ROM that reads a **real Game Boy or Game Boy Color cartridge** through the **Transfer Pak** and plays it on the Nintendo 64.
 
-Info: N64 seems to be too slow for GBC games (clock speed is doubled between GB/GBC) or more human tinkering would be necessary. Try to use --no-audio during build process to check if the game is even running without audio in GBC mode. GB/GBC combo cartridges therefore default to the GB mode, but you can force to start the cartridge in GBC mode.
+Info: N64 might be too slow for some GBC games or more (human) tinkering could be necessary. Try to use --no-audio during build process to check if a broken/slowed down game is even running without audio in GBC mode. GB/GBC combo cartridges can boot in either GB or GBC mode (default: GBC mode), but you can force to start the cartridge in GB mode (see below).
 
 The Transfer Pak was originally meant only to let a few N64 games (e.g. Pokémon Stadium) read data from certain Game Boy games. ANG uses it as a reader for any cartridge:
 
 1. ANG finds the Transfer Pak on one of the four controller ports and reads the cartridge header.
+(if it is not recognized you might need to clean the connectors with rubbing alcohol)
 2. The complete game ROM is copied into the N64's RAM, together with the save data (battery RAM) and the cartridge clock (RTC).
-3. A Game Boy / Game Boy Color emulator built into ANG plays the game. The save data can be written back to the real cartridge.
+(you might need to clean or reinsert the game if it is not recognized - you know the drill!)
+3. A Game Boy / Game Boy Color emulator built into ANG plays the game. The save data can be written back to the real cartridge (use at your own risk!).
 
 ## Features
 
@@ -24,7 +26,7 @@ The Transfer Pak was originally meant only to let a few N64 games (e.g. Pokémon
 - Sound: 4 channels, 32 kHz stereo
 - Writes save data back to the cartridge, checking that the same cartridge is still inserted and verifying the result by reading it back
 - 4 color palettes for Game Boy games, smooth or sharp image filter, turbo button
-- GBC games that also run on the original Game Boy are played as Game Boy games by default: no colors, but faster (no double speed); Z in the main menu starts them in color
+- GB/GBC combo cartridges start in color by default; Z in the main menu starts them as Game Boy games instead: no colors, but faster (no double speed)
 - Runs on NTSC and PAL consoles with the same ROM
 
 ## Using it on real hardware
@@ -32,29 +34,29 @@ The Transfer Pak was originally meant only to let a few N64 games (e.g. Pokémon
 **You need:**
 - a Nintendo 64 (NTSC or PAL)
 - an N64 flash cartridge, e.g. **EverDrive 64**, **SummerCart64** or **64drive**
-- a **Transfer Pak** and an original controller
-- a Game Boy or Game Boy Color cartridge (EverDrive GB and other menu-based flash cards don't work)
+- a **Transfer Pak** and an original controller (most third party controllers don't work with the TransferPak, research first before even putting it in your third party controller!)
+- a Game Boy or Game Boy Color cartridge (EverDrive GB and other menu-based flash cards don't work or you might be able to only play the last flashed game)
 - for games larger than 2 MiB (e.g. bigger GBC games) also the **Expansion Pak**
 
 **Steps:**
 1. Copy `alles_nur_geclaudt.z64` to the SD card of the flash cartridge.
 2. Put the Game Boy cartridge into the Transfer Pak and the Transfer Pak into a controller. Any port works; the game is controlled with controller 1. Ideally plug everything in **before** switching the console on.
 3. Switch the N64 on and start ANG from the flash cartridge menu.
-4. The main menu shows which port the Transfer Pak was found on. **A** reads the header (game title, cartridge type, size), **START** loads the game. GBC games that also run on the original Game Boy start with **START** as Game Boy games (faster, no colors); **Z** starts them as Game Boy Color games. Reading takes a few seconds depending on the size; do not move the cartridge meanwhile.
+4. The main menu shows which port the Transfer Pak was found on. **A** reads the header (game title, cartridge type, size), **START** loads the game. For GB/GBC combo cartridges, **A** (or **START**) then starts them as Game Boy Color games, **Z** as Game Boy games (faster, no colors). Reading takes a few seconds depending on the size; do not move the cartridge meanwhile.
 5. A checksum warning usually means the cartridge contacts were bad while reading: cancel, clean the contacts and try again. "Start anyway" continues regardless.
 
 **Important:** Save data is written to the cartridge **only** through **"Save to cartridge"** in the pause menu. Save before switching off! Do your first test with a cartridge whose save data you do not care about.
 
 ### Controls
 
-| N64                    | Game Boy          |
-|------------------------|-------------------|
-| D-pad / analog stick   | D-pad             |
-| A / C-down             | A                 |
-| B / C-left             | B                 |
-| START                  | START             |
-| Z / C-up               | SELECT            |
-| L                      | Pause menu        |
+| N64                    | Game Boy             |
+|------------------------|----------------------|
+| D-pad / analog stick   | D-pad                |
+| A / C-down             | A                    |
+| B / C-left             | B                    |
+| START                  | START                |
+| Z / C-up               | SELECT               |
+| L                      | Pause menu           |
 | R (hold)               | Turbo / fast-forward |
 
 Pause menu: Resume, Save to cartridge, Reset, Palette, Filter, Main menu.
@@ -142,7 +144,9 @@ sh sim/placement.sh cpu_instrs.gb      # try all positions for the emulator stat
 - Instruction-level timing, not cycle-accurate: the vast majority of games run, some demos and graphics effects do not.
 - Very CPU-heavy GBC games in double speed (e.g. Das Geheimnis der Happy Hippo-Insel) need more than the N64 CPU has in some scenes. They run a bit slower there; the sound slows down with them instead of breaking up.
 - Use 'Save to cartridge' for battery RAM at your own risk!
-- only tested in the emulator 'ares'. Couldn't find my N64/TransferPak yet.
+- only tested in the emulator 'ares'.
+- tested with a PAL N64 + Expansion Pak + 64drive: ~5-10 GB games: all worked flawflessly, ~5-10 GB/GBC games: all worked flawlessly, ~2-3 GBC only games: all worked
+- GBC only carts should be further tested, e.g. big games like Donkey Kong Country
 
 ## History (a.k.a. standing on the shoulders of giants)
 - Super GB Booster and similar devices were released back in the day to play GB games (without) audio on the N64.
@@ -150,4 +154,4 @@ sh sim/placement.sh cpu_instrs.gb      # try all positions for the emulator stat
 - According to a German YTer (https://www.youtube.com/watch?v=2vGGkFmnuow) there is a (rom) patch for PS on the N64 to allow all GB(C) games to be loaded (and played) within its emulator and 18 of 25 games worked in his initial test. Unfortunately nearly all of the GBC games and Wario Blast was not working (maybe SGB features?) - this game seems to work with this repo. Maybe he didn't use the RAM expansion.
 - So the idea to 'unlock' the full potential of the TransferPak was definitely not new.
 
-If you can make it better fork or copy it, I will need the time to find my hardware and test it, will probably take some time until I can fix any bugs which occur on real hardware.
+If you can make it better, fork and/or copy it.
