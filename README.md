@@ -3,20 +3,19 @@
 Author: Claude
 Tester: Soy
 
-(who cares for Riemann, RSA-2048 or P?=NP, the really important stuff is to unlock our obscure childchood accessoiries for our obscure gaming consoles - thats what AI was made for)
+(who cares about Riemann, RSA-2048 or P?=NP, the really important stuff is to unlock our obscure childhood accessories for our obscure gaming consoles - that's what AI was made for)
 
 **Version 0.3141**
 
 An N64 ROM that reads a **real Game Boy or Game Boy Color cartridge** through the **Transfer Pak** and plays it on the Nintendo 64.
 
-Info: N64 might be too slow for some GBC games or more (human) tinkering could be necessary. Try to use --no-audio during build process to check if a broken/slowed down game is even running without audio in GBC mode. GB/GBC combo cartridges can boot in either GB or GBC mode (default: GBC mode), but you can force to start the cartridge in GB mode (see below).
+Info: The N64 might be too slow for some GBC games, or more (human) tinkering could be necessary. Try to use --no-audio during the build process to check if a broken/slowed-down game is even running without audio in GBC mode. GB/GBC combo cartridges can boot in either GB or GBC mode (default: GBC mode), but you can force the cartridge to start in GB mode (see below).
 
 The Transfer Pak was originally meant only to let a few N64 games (e.g. Pokémon Stadium) read data from certain Game Boy games. ANG uses it as a reader for any cartridge:
 
 1. ANG finds the Transfer Pak on one of the four controller ports and reads the cartridge header.
-(if it is not recognized you might need to clean the connectors with rubbing alcohol)
+(if it is not recognized, you might need to reinsert the cartridge or clean its connectors with rubbing alcohol - you know the drill!)
 2. The complete game ROM is copied into the N64's RAM, together with the save data (battery RAM) and the cartridge clock (RTC).
-(you might need to clean or reinsert the game if it is not recognized - you know the drill!)
 3. A Game Boy / Game Boy Color emulator built into ANG plays the game. The save data can be written back to the real cartridge (use at your own risk!).
 
 ## Features
@@ -34,8 +33,8 @@ The Transfer Pak was originally meant only to let a few N64 games (e.g. Pokémon
 **You need:**
 - a Nintendo 64 (NTSC or PAL)
 - an N64 flash cartridge, e.g. **EverDrive 64**, **SummerCart64** or **64drive**
-- a **Transfer Pak** and an original controller (most third party controllers don't work with the TransferPak, research first before even putting it in your third party controller!)
-- a Game Boy or Game Boy Color cartridge (EverDrive GB and other menu-based flash cards don't work or you might be able to only play the last flashed game)
+- a **Transfer Pak** and an original controller (most third-party controllers don't work with the Transfer Pak, do your research before even putting it into your third-party controller!)
+- a Game Boy or Game Boy Color cartridge (EverDrive GB and other menu-based flash cards don't work, or you might only be able to play the last flashed game)
 - for games larger than 2 MiB (e.g. bigger GBC games) also the **Expansion Pak**
 
 **Steps:**
@@ -80,7 +79,7 @@ This produces `alles_nur_geclaudt.z64`. On the first run the script automaticall
 Nothing is installed system-wide; everything goes into `deps/`. The first build takes a few minutes, later builds a few seconds.
 
 **Where it builds:**
-- **Windows / macOS:** with **Docker** (Docker Desktop must be running). On Windows run `build.sh` from Git Bash or WSL. The dependencies are then kept in the Docker volume `ang-deps`.
+- **Windows / macOS:** with **Docker** (Docker Desktop must be running). On Windows run `build.sh` from Git Bash (from WSL only if Docker Desktop's WSL integration is enabled for that distribution). The dependencies are then kept in the Docker volume `ang-deps`.
 - **Linux (x86_64):** directly, if `git curl make gcc tar libpng-dev` are installed; otherwise also via Docker.
 - `--docker` or `--local` forces the choice. If `N64_INST` points to an existing libdragon installation, that one is used.
 
@@ -128,7 +127,7 @@ The emulator only stops the CPU emulation for graphics events that a game can no
 
 Many games wait for the next frame in a short loop that polls a flag in RAM (`ldh a,[flag] / cp 1 / jr nz`). ANG recognizes such loops and skips their passes up to the next event that could change the flag, with exactly the same timing. In Donkey Kong Country (GBC, double speed) this was about 70 % of all executed instructions on the title screen.
 
-The caches of the N64 are direct mapped: which code and data evict each other depends only on their addresses (modulo 16 KiB for instructions, 8 KiB for data). So ANG fixes these positions instead of leaving them to chance: the emulator's code and tables are aligned to the cache sizes, and the emulator state sits at a fixed offset (`GB_OFFSET` in `src/gb.h`) that was chosen by trying all positions in the simulator. The cache behaviour is then the same in every build, and the same in the simulator as on the console.
+The caches of the N64 are direct mapped: which code and data evict each other depends only on their addresses (modulo 16 KiB for instructions, 8 KiB for data). So ANG fixes these positions instead of leaving them to chance: the emulator's code and tables are aligned to the cache sizes, and the emulator state sits at a fixed offset (`GB_OFFSET` in `src/gb.h`) that was chosen by trying all positions in the simulator. The cache behavior is then the same in every build, and the same in the simulator as on the console.
 
 To measure (on Linux or in Docker, needs Node.js):
 ```sh
@@ -144,14 +143,14 @@ sh sim/placement.sh cpu_instrs.gb      # try all positions for the emulator stat
 - Instruction-level timing, not cycle-accurate: the vast majority of games run, some demos and graphics effects do not.
 - Very CPU-heavy GBC games in double speed (e.g. Das Geheimnis der Happy Hippo-Insel) need more than the N64 CPU has in some scenes. They run a bit slower there; the sound slows down with them instead of breaking up.
 - Use 'Save to cartridge' for battery RAM at your own risk!
-- only tested in the emulator 'ares'.
-- tested with a PAL N64 + Expansion Pak + 64drive: ~5-10 GB games: all worked flawflessly, ~5-10 GB/GBC games: all worked flawlessly, ~2-3 GBC only games: all worked
-- GBC only carts should be further tested, e.g. big games like Donkey Kong Country
+- Tested in the emulator 'ares'.
+- Tested with a PAL N64 + Expansion Pak + 64drive: ~5-10 GB games: all worked flawlessly, ~5-10 GB/GBC games: all worked flawlessly, ~2-3 GBC-only games: all worked.
+- GBC-only carts should be tested further, e.g. big games like Donkey Kong Country.
 
 ## History (a.k.a. standing on the shoulders of giants)
-- Super GB Booster and similar devices were released back in the day to play GB games (without) audio on the N64.
-- TransferBoy (https://github.com/joeldipops/TransferBoy) tries to achieve the same goal. I didn't test it - the README mentions a performance of ~10 fps. Seems to be abandoned for the time.
-- According to a German YTer (https://www.youtube.com/watch?v=2vGGkFmnuow) there is a (rom) patch for PS on the N64 to allow all GB(C) games to be loaded (and played) within its emulator and 18 of 25 games worked in his initial test. Unfortunately nearly all of the GBC games and Wario Blast was not working (maybe SGB features?) - this game seems to work with this repo. Maybe he didn't use the RAM expansion.
-- So the idea to 'unlock' the full potential of the TransferPak was definitely not new.
+- Super GB Booster and similar devices were released back in the day to play GB games without audio on the N64.
+- TransferBoy (https://github.com/joeldipops/TransferBoy) tries to achieve the same goal. I didn't test it - the README mentions a performance of ~10 fps. It seems to have been abandoned for the time being.
+- According to a German YouTuber (https://www.youtube.com/watch?v=2vGGkFmnuow) there is a (ROM) patch for Pok�mon Stadium on the N64 to allow all GB(C) games to be loaded (and played) within its emulator and 18 of 25 games worked in his initial test. Unfortunately nearly all of the GBC games and Wario Blast were not working (maybe SGB features?) - this game seems to work with this repo. Maybe he didn't use the Expansion Pak.
+- So the idea to 'unlock' the full potential of the Transfer Pak was definitely not new.
 
 If you can make it better, fork and/or copy it.
