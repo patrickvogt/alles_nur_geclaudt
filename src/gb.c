@@ -308,6 +308,11 @@ static void hdma_block(gb_t *g) {
 
 static void io_write_(gb_t *g, uint8_t r, uint8_t v);
 static void io_write(gb_t *g, uint8_t r, uint8_t v) {
+    /* CGB palettes only matter for drawing: unless a line is due to be
+     * drawn first (render_due, as for VRAM), the hardware need not be
+     * brought up to date, and no event changes. Games rewrite them on
+     * every line (Happy Hippo: 870 writes per frame) */
+    if (r >= 0x68 && r <= 0x6B && g->pending < g->render_due) { io_write_(g, r, v); return; }
     gb_sync(g);
     io_write_(g, r, v);
     schedule(g);
@@ -840,16 +845,16 @@ static void ppu_tick(gb_t *g, int dots) {
 /* Dots until the next PPU state change that has to happen on time: one the
  * CPU cannot see happen without syncing first. Every IO access syncs (so
  * STAT and LY are always read up to date), so only these need an event:
- * a STAT interrupt source (then every change), an HDMA block at mode 0,
+ * a change that can raise a STAT interrupt (stat_dots_left), an HDMA block at mode 0,
  * VBlank, and drawing the first line of a frame. The other lines are drawn
  * late, in batches, by the next sync: everything they depend on syncs first
  * when written (IO registers, and VRAM/OAM through render_due, see
  * schedule). Keeps the interpreter and the renderer out of each other's
  * cache. The rest is done in passing by the next ppu_tick. */
+static int stat_dots_left(gb_t *g, int ev);
+
 static int ppu_dots_left(gb_t *g) {
     if (!(g->io[0x40] & 0x80)) return GB_CYCLES_PER_FRAME - (int)g->lcd_off_clock;
-    static const int len[4] = {204, 456, 80, 172};
-    if (g->io[0x41] & 0x68) return len[g->ppu_mode] - g->ppu_clock;
     /* position in the line (mode 2: 0-79, mode 3: 80-251, mode 0: 252-455)
      * and in the frame (70224 dots, VBlank from line 144) */
     static const int base[4] = {252, 0, 0, 80};
@@ -860,6 +865,7 @@ static int ppu_dots_left(gb_t *g) {
     if (g->fb && !g->skip_render && ly >= 144 && to_frame + 80 < ev) ev = to_frame + 80;
     if (g->hdma_len > 0) { int d = AT_LINE_OFFSET(252); if (d < ev) ev = d; }
 #undef AT_LINE_OFFSET
+    if (g->io[0x41] & 0x78) ev = stat_dots_left(g, ev);
     return ev;
 }
 
@@ -1898,3 +1904,33 @@ static __attribute__((noinline)) void bgpal_flush(gb_t *g) {
 }
 
 void gb_set_dmg_mode(bool on) { dmg_mode = on; }
+
+/* With STAT interrupt sources enabled: dots until the next mode or line
+ * change that can raise the interrupt (at most ev). The changes between
+ * need no event: ppu_tick goes through them one by one (stat_update), so
+ * the STAT line is right when the next one comes. */
+static int stat_dots_left(gb_t *g, int ev) {
+    static const int len[4] = {204, 456, 80, 172};
+    uint8_t s = g->io[0x41], lyc = g->io[0x45];
+    int mode = g->ppu_mode, ly = g->ly, d = len[mode] - g->ppu_clock;
+    while (d < ev) {
+        bool hit;
+        switch (mode) {
+        case 2: mode = 3; hit = false; break;
+        case 3: mode = 0; hit = s & 0x08; break;
+        case 0:
+            ly++;
+            if (ly == 144) { mode = 1; hit = s & 0x10; } else { mode = 2; hit = s & 0x20; }
+            hit |= (s & 0x40) && ly == lyc;
+            break;
+        default:
+            ly++;
+            if (ly == 154) { ly = 0; mode = 2; hit = s & 0x20; } else hit = false;
+            hit |= (s & 0x40) && ly == lyc;
+            break;
+        }
+        if (hit) return d;
+        d += len[mode];
+    }
+    return ev;
+}
