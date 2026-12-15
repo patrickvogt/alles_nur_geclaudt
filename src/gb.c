@@ -1081,6 +1081,8 @@ static void apu_emit(gb_t *g) {
     }
 }
 
+static void apu_run(gb_t *g, uint32_t *pendp);
+
 static void apu_sync(gb_t *g) {
     uint32_t pend = g->apu_pending;
     g->apu_pending = 0;
@@ -1093,6 +1095,9 @@ static void apu_sync(gb_t *g) {
             g->smp_left -= (int32_t)(pend << 16);
             break;
         }
+        /* until the next frame sequencer step nothing changes but the
+         * waveform positions: synthesise in one go */
+        if (g->apu_on && g->fs_timer > (int32_t)need) { apu_run(g, &pend); continue; }
         if (g->apu_on && need) apu_advance(g, (int)need);
         pend -= need;
         g->smp_left -= (int32_t)(need << 16);
@@ -2034,4 +2039,94 @@ static __attribute__((noinline)) void pal_log_write(gb_t *g, uint8_t r, uint8_t 
     pal_log[pal_log_n].v = v;
     pal_log_n++;
     if (*ix & 0x80) *ix = (uint8_t)(0x80 | ((i + 1) & 0x3F));
+}
+
+/* where the interpreter and the renderer leave the I-cache coldest */
+TEXT_AT(1984);
+/* Samples up to the next frame sequencer step (or the end of pend), the
+ * same as apu_advance + apu_emit per sample: within the run only timers,
+ * positions and the LFSR change, so the channels live in registers and
+ * their outputs, already panned and scaled, come from small tables. */
+static __attribute__((noinline)) void apu_run(gb_t *g, uint32_t *pendp) {
+    uint8_t nr51 = g->io[0x25], nr50 = g->io[0x24];
+    int wl = ((((nr50 >> 4) & 7) + 1)) * 60, wr = ((nr50 & 7) + 1) * 60;
+    int32_t sqL[2][8], sqR[2][8], wvL[32], wvR[32], nzL[2], nzR[2];
+    gb_chan_t *c0 = &g->ch[0], *c1 = &g->ch[1], *c2 = &g->ch[2], *c3 = &g->ch[3];
+    for (int n = 0; n < 2; n++) {
+        gb_chan_t *c = &g->ch[n];
+        int ml = nr51 & (0x10 << n) ? wl : 0, mr = nr51 & (0x01 << n) ? wr : 0;
+        for (int k = 0; k < 8; k++) {
+            int v = !c->dac ? 0 : (c->on && duty_tab[c->duty][k] ? c->volume : 0) * 2 - 15;
+            sqL[n][k] = v * ml; sqR[n][k] = v * mr;
+        }
+    }
+    {
+        int ml = nr51 & 0x40 ? wl : 0, mr = nr51 & 0x04 ? wr : 0;
+        for (int k = 0; k < 32; k++) {
+            int v = 0;
+            if (c2->dac) {
+                if (c2->on) {
+                    int x = g->wave[k >> 1];
+                    x = (k & 1) ? (x & 0xF) : (x >> 4);
+                    v = c2->wave_shift ? x >> (c2->wave_shift - 1) : 0;
+                }
+                v = v * 2 - 15;
+            }
+            wvL[k] = v * ml; wvR[k] = v * mr;
+        }
+        ml = nr51 & 0x80 ? wl : 0; mr = nr51 & 0x08 ? wr : 0;
+        for (int k = 0; k < 2; k++) {
+            int v = !c3->dac ? 0 : (c3->on && !k ? c3->volume : 0) * 2 - 15;
+            nzL[k] = v * ml; nzR[k] = v * mr;
+        }
+    }
+    bool on0 = c0->on, on1 = c1->on, on2 = c2->on, on3 = c3->on, w7 = g->io[0x22] & 8;
+    int p0 = chan_period(g, 0), p1 = chan_period(g, 1), p2 = chan_period(g, 2), p3 = chan_period(g, 3);
+    int t0 = c0->timer, t1 = c1->timer, t2 = c2->timer, t3 = c3->timer;
+    int q0 = c0->pos, q1 = c1->pos, q2 = c2->pos;
+    uint32_t lfsr = c3->lfsr;
+    int32_t fs = g->fs_timer, sl = g->smp_left, step = g->smp_step, hl = g->hp_l, hr = g->hp_r;
+    uint32_t pend = *pendp, w = g->abuf_w, mask = g->abuf_len - 1;
+    uint32_t space = g->abuf ? g->abuf_len - (g->abuf_w - g->abuf_r) : 0;
+    int16_t *buf = g->abuf;
+#define SQ_STEP(t, p, q, m) do { t -= (int)need; if (t <= 0) { \
+        int s_ = t + p > 0 ? 1 : 1 + (-t) / p; t += s_ * p; q = (q + s_) & (m); } } while (0)
+    for (;;) {
+        uint32_t need = (uint32_t)(sl + 0xFFFF) >> 16;
+        if (need > pend || fs <= (int32_t)need) break;
+        fs -= (int32_t)need; pend -= need; sl -= (int32_t)(need << 16);
+        if (on0) SQ_STEP(t0, p0, q0, 7);
+        if (on1) SQ_STEP(t1, p1, q1, 7);
+        if (on2) SQ_STEP(t2, p2, q2, 31);
+        if (on3) {
+            t3 -= (int)need;
+            while (t3 <= 0) {
+                t3 += p3;
+                uint32_t x = (lfsr ^ (lfsr >> 1)) & 1;
+                lfsr = (lfsr >> 1) | (x << 14);
+                if (w7) lfsr = (lfsr & ~0x40u) | (x << 6);
+            }
+        }
+        int32_t il = (sqL[0][q0] + sqL[1][q1] + wvL[q2] + nzL[lfsr & 1]) << 8;
+        int32_t ir = (sqR[0][q0] + sqR[1][q1] + wvR[q2] + nzR[lfsr & 1]) << 8;
+        int32_t ol = il - hl, or_ = ir - hr;
+        hl = il - ((ol * 255) >> 8);
+        hr = ir - ((or_ * 255) >> 8);
+        ol >>= 8; or_ >>= 8;
+        ol = ol > 32767 ? 32767 : ol < -32768 ? -32768 : ol;
+        or_ = or_ > 32767 ? 32767 : or_ < -32768 ? -32768 : or_;
+        if (space) {
+            space--;
+            uint32_t i = (w & mask) * 2;
+            buf[i] = (int16_t)ol; buf[i + 1] = (int16_t)or_;
+            w++;
+        }
+        sl += step;
+    }
+#undef SQ_STEP
+    c0->timer = t0; c1->timer = t1; c2->timer = t2; c3->timer = t3;
+    c0->pos = q0; c1->pos = q1; c2->pos = q2; c3->lfsr = (uint16_t)lfsr;
+    g->fs_timer = fs; g->smp_left = sl; g->hp_l = hl; g->hp_r = hr;
+    g->abuf_w = w;
+    *pendp = pend;
 }
