@@ -40,6 +40,17 @@ static void gb_sync(gb_t *g);
 static void schedule(gb_t *g);
 static void cgb_pair_update(gb_t *g, int pal);
 static void bgpal_flush(gb_t *g);
+static uint32_t bgcol_dirty;   /* BG colours written since the last drawn line (bit = colour) */
+/* Lines are drawn late and in batches: a line whose time has come is only
+ * queued (lines defer_first .. +defer_n-1), and the queue is drawn when
+ * something it depends on changes (render_flush) or at VBlank. Palette
+ * writes meanwhile go to pal_log, which render_flush applies line by line,
+ * so games that change palettes on every line still draw in one batch. */
+static uint8_t defer_first, defer_n;
+static struct { uint8_t line, reg, idx, v; } pal_log[1024];
+static int pal_log_n;
+static void render_flush(gb_t *g);
+static void pal_log_write(gb_t *g, uint8_t r, uint8_t v);
 
 /* ======================================================================
  * Cartridge header
@@ -214,6 +225,7 @@ static void wr_slow(gb_t *g, uint16_t a, uint8_t v) {
     if (a < 0x8000) { mbc_write(g, a, v); return; }
     if (a < 0xA000) {   /* only while lines are drawn late (vram_lazy) */
         if (g->pending >= g->render_due) gb_sync(g);
+        if (defer_n) render_flush(g);
         g->vram[g->vram_bank][a & 0x1FFF] = v;
         return;
     }
@@ -221,6 +233,7 @@ static void wr_slow(gb_t *g, uint16_t a, uint8_t v) {
     if (a < 0xFE00) { g->wram[g->wram_bank][a & 0xFFF] = v; return; }
     if (a < 0xFEA0) {
         if (g->pending >= g->render_due) gb_sync(g);
+        if (defer_n) render_flush(g);
         g->oam[a - 0xFE00] = v;
         return;
     }
@@ -252,6 +265,7 @@ static uint16_t cgb_color(const uint8_t *pal, int idx) {
 
 static uint8_t io_read(gb_t *g, uint8_t r) {
     if (r) gb_sync(g);
+    if (defer_n && (r | 2) == 0x6B) render_flush(g);   /* palette data: apply pal_log */
     switch (r) {
     case 0x00: {
         uint8_t sel = g->io[0] & 0x30, low = 0x0F;
@@ -312,8 +326,14 @@ static void io_write(gb_t *g, uint8_t r, uint8_t v) {
      * drawn first (render_due, as for VRAM), the hardware need not be
      * brought up to date, and no event changes. Games rewrite them on
      * every line (Happy Hippo: 870 writes per frame) */
-    if (r >= 0x68 && r <= 0x6B && g->pending < g->render_due) { io_write_(g, r, v); return; }
+    if (r >= 0x68 && r <= 0x6B) {
+        if (g->pending >= g->render_due) gb_sync(g);   /* queues the lines due */
+        if ((r & 1) && g->cgb && defer_n) pal_log_write(g, r, v);
+        else io_write_(g, r, v);
+        return;
+    }
     gb_sync(g);
+    if (defer_n && r >= 0x40 && r <= 0x6B) render_flush(g);   /* registers the drawing reads */
     io_write_(g, r, v);
     schedule(g);
 }
@@ -376,6 +396,7 @@ static void io_write_(gb_t *g, uint8_t r, uint8_t v) {
             /* games rewrite palettes many times per frame: the colours are
              * only computed when the next line is drawn */
             g->bgpal_dirty |= (uint8_t)(1 << (i >> 3));
+            bgcol_dirty |= 1u << (i >> 1);
             if (g->io[0x68] & 0x80) g->io[0x68] = 0x80 | ((i + 1) & 0x3F);
         }
         return;
@@ -806,13 +827,15 @@ static void ppu_tick(gb_t *g, int dots) {
             if (g->ppu_clock < 80) return;
             g->ppu_clock -= 80;
             g->ppu_mode = 3;
-            render_line(g);
+            if (g->skip_render || !g->fb) render_line(g);
+            else { if (!defer_n) defer_first = (uint8_t)g->ly; defer_n++; }
             break;
         case 3:
             if (g->ppu_clock < 172) return;
             g->ppu_clock -= 172;
             g->ppu_mode = 0;
             if (g->hdma_len > 0) {
+                if (defer_n) render_flush(g);
                 hdma_block(g);
                 if (--g->hdma_len == 0) g->hdma_len = -1;
             }
@@ -823,6 +846,7 @@ static void ppu_tick(gb_t *g, int dots) {
             g->ppu_clock -= 204;
             g->ly++;
             if (g->ly == 144) {
+                if (defer_n) render_flush(g);
                 g->ppu_mode = 1;
                 IF |= 1;
                 g->frame_done = true;
@@ -1718,6 +1742,7 @@ void gb_run_frame(gb_t *g) {
         }
     }
     gb_sync(g);
+    if (defer_n) render_flush(g);
     apu_sync(g);
 }
 
@@ -1763,6 +1788,8 @@ void gb_reset(gb_t *g) {
     g->rom_bank = 1;
     g->wram_bank = 1;
     idle_armed = 0xFFFF;
+    bgcol_dirty = 0;
+    defer_n = 0; pal_log_n = 0;
     g->hdma_len = -1;
 
     if (g->cgb) {
@@ -1896,12 +1923,23 @@ static __attribute__((noinline)) int32_t idle_skip(gb_t *g, uint16_t tgt, uint16
 /* Brings the colours of the BG palettes written since the last drawn line
  * up to date (see io_write_ 0x69). */
 static __attribute__((noinline)) void bgpal_flush(gb_t *g) {
+    /* only the colours written: a colour is in 7 of its palette's 16 pairs */
     for (int p = 0; p < 8; p++) {
         if (!(g->bgpal_dirty & (1 << p))) continue;
-        for (int c = p * 4; c < p * 4 + 4; c++) g->bgcol[c] = cgb_color(g->bgpal, c);
-        cgb_pair_update(g, p);
+        uint16_t *c = &g->bgcol[p * 4];
+        uint32_t *pal2 = g->bg_cpal2[p];
+        for (int k = 0; k < 4; k++) {
+            if (!(bgcol_dirty & (1u << (p * 4 + k)))) continue;
+            uint16_t col = cgb_color(g->bgpal, p * 4 + k);
+            c[k] = col;
+            for (int j = 0; j < 4; j++) {
+                pal2[k * 4 + j] = PAIR(col, c[j], 16);
+                pal2[j * 4 + k] = PAIR(c[j], col, 16);
+            }
+        }
     }
     g->bgpal_dirty = 0;
+    bgcol_dirty = 0;
 }
 
 void gb_set_dmg_mode(bool on) { dmg_mode = on; }
@@ -1934,4 +1972,45 @@ static int stat_dots_left(gb_t *g, int ev) {
         d += len[mode];
     }
     return ev;
+}
+
+static void pal_apply(gb_t *g, uint8_t r, int i, uint8_t v) {
+    if (r == 0x69) {
+        g->bgpal[i] = v;
+        g->bgpal_dirty |= (uint8_t)(1 << (i >> 3));
+        bgcol_dirty |= 1u << (i >> 1);
+    } else {
+        g->objpal[i] = v;
+        g->objcol[i >> 1] = cgb_color(g->objpal, i >> 1);
+    }
+}
+
+/* Draws the queued lines (see defer_n), each with the palettes written
+ * before its time, then applies the rest of pal_log. */
+static __attribute__((noinline)) void render_flush(gb_t *g) {
+    int ly = g->ly, k = 0;
+    for (int n = 0; n < defer_n; n++) {
+        int line = defer_first + n;
+        for (; k < pal_log_n && pal_log[k].line <= line; k++) pal_apply(g, pal_log[k].reg, pal_log[k].idx, pal_log[k].v);
+        g->ly = (uint8_t)line;
+        render_line(g);
+    }
+    for (; k < pal_log_n; k++) pal_apply(g, pal_log[k].reg, pal_log[k].idx, pal_log[k].v);
+    g->ly = (uint8_t)ly;
+    defer_n = 0;
+    pal_log_n = 0;
+}
+
+/* FF69/FF6B written while lines are queued: those lines still need the
+ * old colours, so the write waits in pal_log (with its index) */
+static __attribute__((noinline)) void pal_log_write(gb_t *g, uint8_t r, uint8_t v) {
+    if (pal_log_n == (int)(sizeof pal_log / sizeof pal_log[0])) { render_flush(g); io_write_(g, r, v); return; }
+    uint8_t *ix = &g->io[r - 1];
+    int i = *ix & 0x3F;
+    pal_log[pal_log_n].line = (uint8_t)(defer_first + defer_n);
+    pal_log[pal_log_n].reg = r;
+    pal_log[pal_log_n].idx = (uint8_t)i;
+    pal_log[pal_log_n].v = v;
+    pal_log_n++;
+    if (*ix & 0x80) *ix = (uint8_t)(0x80 | ((i + 1) & 0x3F));
 }
