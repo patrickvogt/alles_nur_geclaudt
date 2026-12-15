@@ -18,6 +18,9 @@
 #define ANG_AUDIO_RATE 32000   /* 22050 with ./build.sh --audio-rate-low */
 #endif
 #define AUDIO_RATE ANG_AUDIO_RATE
+/* At most this many GB frames per drawn picture when behind (the others are
+ * emulated without drawing); beyond that the game slows down instead */
+#define MAX_FRAMES_PER_PICTURE 8
 #define RING_FRAMES 4096
 
 /* fixed cache placement, see GB_PLACED in gb.h */
@@ -530,7 +533,7 @@ static void run_game(void) {
         /* how far behind are we? emulate all due frames, draw only the last
          * one (game speed and audio stay correct, only display rate drops) */
         int todo = turbo ? 4 : 1 + (int)((now - next) / frame_ticks);
-        if (todo > 4) { todo = 4; next = now; }
+        if (todo > MAX_FRAMES_PER_PICTURE) { todo = MAX_FRAMES_PER_PICTURE; next = now; }
         surface_t *s = display_try_get();
         uint16_t *target = s ? (uint16_t *)CachedAddr(s->buffer) : NULL;
         if (target) gb_set_framebuffer(&gb, target, (int)(s->stride / 2));
