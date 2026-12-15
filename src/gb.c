@@ -50,6 +50,9 @@ static uint8_t defer_first, defer_n;
 static struct { uint8_t line, reg, idx, v; } pal_log[1024];
 static int pal_log_n;
 static void render_flush(gb_t *g);
+/* sprites per line, sorted once per batch by render_flush (sl_on) */
+static bool sl_on;
+static uint8_t sl_n[144], sl_idx[144][10];
 static void pal_log_write(gb_t *g, uint8_t r, uint8_t v);
 
 /* ======================================================================
@@ -722,7 +725,10 @@ static void render_line(gb_t *g) {
     /* sprite selection first: BG priority info is only needed with sprites */
     int idx[10] UNINIT, n = 0;
     int h = (lcdc & 4) ? 16 : 8;
-    if (lcdc & 2) {
+    if (sl_on) {
+        n = sl_n[ly];
+        for (int i = 0; i < n; i++) idx[i] = sl_idx[ly][i];
+    } else if (lcdc & 2) {
         /* sprite top y = o[0] - 16; on this line if y <= ly < y + h */
         unsigned l16 = (unsigned)ly + 16;
         for (const uint8_t *o = g->oam; o < g->oam + 160; o += 4)
@@ -1989,12 +1995,27 @@ static void pal_apply(gb_t *g, uint8_t r, int i, uint8_t v) {
  * before its time, then applies the rest of pal_log. */
 static __attribute__((noinline)) void render_flush(gb_t *g) {
     int ly = g->ly, k = 0;
+    /* sprites cannot change during the batch: one pass over OAM sorts
+     * them onto its lines, in OAM order, at most 10 per line */
+    int first = defer_first, last = defer_first + defer_n - 1;
+    for (int l = first; l <= last; l++) sl_n[l] = 0;
+    uint8_t lcdc = g->io[0x40];
+    if (lcdc & 2) {
+        int h = (lcdc & 4) ? 16 : 8;
+        for (int i = 0; i < 40; i++) {
+            int y0 = g->oam[i * 4] - 16, a = y0 > first ? y0 : first, b = y0 + h - 1 < last ? y0 + h - 1 : last;
+            for (int l = a; l <= b; l++)
+                if (sl_n[l] < 10) sl_idx[l][sl_n[l]++] = (uint8_t)i;
+        }
+    }
+    sl_on = true;
     for (int n = 0; n < defer_n; n++) {
         int line = defer_first + n;
         for (; k < pal_log_n && pal_log[k].line <= line; k++) pal_apply(g, pal_log[k].reg, pal_log[k].idx, pal_log[k].v);
         g->ly = (uint8_t)line;
         render_line(g);
     }
+    sl_on = false;
     for (; k < pal_log_n; k++) pal_apply(g, pal_log[k].reg, pal_log[k].idx, pal_log[k].v);
     g->ly = (uint8_t)ly;
     defer_n = 0;
