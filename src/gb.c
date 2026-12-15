@@ -1185,6 +1185,7 @@ uint32_t gb_audio_read(gb_t *g, int16_t *dst, uint32_t frames) {
 /* the interpreter stays at its I-cache position when the code above
  * shrinks (GB_NO_AUDIO) */
 TEXT_AT(288);
+/* ldh to HRAM (FF80-FFFE, plain memory) skips the slow path. */
 /* Opcodes: through the page the PC is on (fetch_mem[addr], fetch_page = its
  * first address), saving the page-table lookup. Globals rather than locals
  * and the page change in a function of its own: cpu_run has no registers to
@@ -1607,7 +1608,7 @@ static void cpu_run(gb_t *g) {
     case 0xDC: t = IMM16(); if (F & FC) { PUSH(PC); PC = t; { cyc = 24; break; } } { cyc = 12; break; }
     case 0xDE: ALU(3, IMM8()); { cyc = 8; break; }
 
-    case 0xE0: wr(g, (uint16_t)(0xFF00 | IMM8()), A); { cyc = 12; break; }
+    case 0xE0: v = IMM8(); if (v >= 0x80 && v != 0xFF) g->hram[v & 0x7F] = A; else wr(g, (uint16_t)(0xFF00 | v), A); { cyc = 12; break; }
     case 0xE1: SETHL(POP()); { cyc = 12; break; }
     case 0xE2: wr(g, (uint16_t)(0xFF00 | C), A); { cyc = 8; break; }
     case 0xE5: PUSH(rHL); { cyc = 16; break; }
@@ -1617,7 +1618,7 @@ static void cpu_run(gb_t *g) {
     case 0xEA: wr(g, IMM16(), A); { cyc = 16; break; }
     case 0xEE: ALU(5, IMM8()); { cyc = 8; break; }
 
-    case 0xF0: A = rd(g, (uint16_t)(0xFF00 | IMM8())); { cyc = 12; break; }
+    case 0xF0: v = IMM8(); A = v >= 0x80 && v != 0xFF ? g->hram[v & 0x7F] : rd(g, (uint16_t)(0xFF00 | v)); { cyc = 12; break; }
     case 0xF1: t = POP(); A = t >> 8; F = t & 0xF0; { cyc = 12; break; }
     case 0xF2: A = rd(g, (uint16_t)(0xFF00 | C)); { cyc = 8; break; }
     case 0xF3: g->ime = false; g->ime_pending = false; { cyc = 4; break; }
