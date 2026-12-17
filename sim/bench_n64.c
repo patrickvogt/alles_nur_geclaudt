@@ -9,6 +9,7 @@
  * modes: 1 cpu  2 full  3 render(worst, DMG)  4 renderbg  5 rendercgb(worst)  6 apu  7 present
  *        8 render only (the ROM's screen after 60 frames)  9 full, frames skipped
  *        10 like 2, half pictures (every other line, alternating, the rest copied)
+ * mode + 200: mono sound
  * 2 - 9 - 8 = what drawing costs besides the drawing itself (PPU events)
  */
 #include <stddef.h>
@@ -65,7 +66,7 @@ __asm__(
     ".set reorder\n");
 static uint16_t fb[GB_W * GB_H] __attribute__((aligned(16)));
 static uint16_t vifb[GB_W * GB_H] __attribute__((aligned(16)));
-static int16_t ring[4096 * 2];
+static int16_t ring[4096 * 2] __attribute__((aligned(16)));
 static int16_t abuf[1024 * 2];
 static uint8_t sram_buf[0x20000];
 static uint8_t dummy_rom[0x8000];
@@ -92,6 +93,8 @@ static void stress_state(int sprites, int cgb) {
 void bench_main(void) {
     int mode = (int)params.mode, frames = (int)params.frames;
     uint32_t steps = 0, halted = 0, cyc = 0;
+    bool mono = mode >= 200;   /* mode + 200: mono sound */
+    if (mono) mode -= 200;
 
     if (mode == 1 || mode == 2 || mode == 8 || mode == 9 || mode == 10) {
         uint8_t *rom = (uint8_t *)(uintptr_t)params.rom_addr;
@@ -102,6 +105,7 @@ void bench_main(void) {
         gb_init(&g, rom, params.romsize, ss ? sram_buf : NULL, ss);
         gb_set_framebuffer(&g, mode == 1 ? NULL : fb, GB_W);
         if (mode != 1) gb_set_audio(&g, ANG_AUDIO_RATE, ring, 4096);
+        g.mono = mono;
         g.skip_render = mode == 1 || mode == 9;
         for (int i = 0; i < (mode == 8 ? 60 : frames); i++) {
             uint16_t *cur = (i & 1) ? vifb : fb, *prev = (i & 1) ? fb : vifb;

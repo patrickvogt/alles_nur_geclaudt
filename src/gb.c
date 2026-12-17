@@ -1067,6 +1067,7 @@ static void apu_emit(gb_t *g) {
     }
     /* scale to ~int16 and remove DC with a simple high-pass filter */
     int32_t il = l * 60 << 8, ir = r * 60 << 8;
+    if (g->mono) { il = ir = (l + r) * 60 << 7; g->hp_r = g->hp_l; }
     int32_t ol = il - g->hp_l, or_ = ir - g->hp_r;
     g->hp_l = il - ((ol * 255) >> 8);
     g->hp_r = ir - ((or_ * 255) >> 8);
@@ -1179,14 +1180,15 @@ static void apu_write(gb_t *g, uint8_t r, uint8_t v) {
 uint32_t gb_audio_available(gb_t *g) { return g->abuf_w - g->abuf_r; }
 
 uint32_t gb_audio_read(gb_t *g, int16_t *dst, uint32_t frames) {
-    uint32_t n = 0;
-    while (n < frames && g->abuf_r != g->abuf_w) {
-        uint32_t i = (g->abuf_r & (g->abuf_len - 1)) * 2;
-        dst[n * 2] = g->abuf[i];
-        dst[n * 2 + 1] = g->abuf[i + 1];
-        g->abuf_r++;
-        n++;
-    }
+    /* at most two blocks: up to the end of the ring, then from its start */
+    uint32_t r = g->abuf_r, n = g->abuf_w - r;
+    if (n > frames) n = frames;
+    if (!n) return 0;
+    uint32_t i = r & (g->abuf_len - 1), first = g->abuf_len - i;
+    if (first > n) first = n;
+    memcpy(dst, &g->abuf[i * 2], first * 4);
+    if (n > first) memcpy(dst + first * 2, g->abuf, (n - first) * 4);
+    g->abuf_r = r + n;
     return n;
 }
 
@@ -2052,7 +2054,7 @@ static __attribute__((noinline)) void pal_log_write(gb_t *g, uint8_t r, uint8_t 
 }
 
 /* where the interpreter and the renderer leave the I-cache coldest */
-TEXT_AT(1984);
+TEXT_AT(11360);
 /* Samples up to the next frame sequencer step (or the end of pend), the
  * same as apu_advance + apu_emit per sample: within the run only timers,
  * positions and the LFSR change, so the channels live in registers and
@@ -2060,11 +2062,15 @@ TEXT_AT(1984);
 static __attribute__((noinline)) void apu_run(gb_t *g, uint32_t *pendp) {
     uint8_t nr51 = g->io[0x25], nr50 = g->io[0x24];
     int wl = ((((nr50 >> 4) & 7) + 1)) * 60, wr = ((nr50 & 7) + 1) * 60;
+    /* mono: the left tables hold left + right, the sum is shifted one less */
+    bool mono = g->mono;
+#define MONO_MIX() do { if (mono) { ml += mr; mr = 0; } } while (0)
     int32_t sqL[2][8], sqR[2][8], wvL[32], wvR[32], nzL[2], nzR[2];
     gb_chan_t *c0 = &g->ch[0], *c1 = &g->ch[1], *c2 = &g->ch[2], *c3 = &g->ch[3];
     for (int n = 0; n < 2; n++) {
         gb_chan_t *c = &g->ch[n];
         int ml = nr51 & (0x10 << n) ? wl : 0, mr = nr51 & (0x01 << n) ? wr : 0;
+        MONO_MIX();
         for (int k = 0; k < 8; k++) {
             int v = !c->dac ? 0 : (c->on && duty_tab[c->duty][k] ? c->volume : 0) * 2 - 15;
             sqL[n][k] = v * ml; sqR[n][k] = v * mr;
@@ -2072,6 +2078,7 @@ static __attribute__((noinline)) void apu_run(gb_t *g, uint32_t *pendp) {
     }
     {
         int ml = nr51 & 0x40 ? wl : 0, mr = nr51 & 0x04 ? wr : 0;
+        MONO_MIX();
         for (int k = 0; k < 32; k++) {
             int v = 0;
             if (c2->dac) {
@@ -2085,6 +2092,7 @@ static __attribute__((noinline)) void apu_run(gb_t *g, uint32_t *pendp) {
             wvL[k] = v * ml; wvR[k] = v * mr;
         }
         ml = nr51 & 0x80 ? wl : 0; mr = nr51 & 0x08 ? wr : 0;
+        MONO_MIX();
         for (int k = 0; k < 2; k++) {
             int v = !c3->dac ? 0 : (c3->on && !k ? c3->volume : 0) * 2 - 15;
             nzL[k] = v * ml; nzR[k] = v * mr;
@@ -2099,41 +2107,64 @@ static __attribute__((noinline)) void apu_run(gb_t *g, uint32_t *pendp) {
     uint32_t pend = *pendp, w = g->abuf_w, mask = g->abuf_len - 1;
     uint32_t space = g->abuf ? g->abuf_len - (g->abuf_w - g->abuf_r) : 0;
     int16_t *buf = g->abuf;
+    /* a ring line starting at w is written whole before it is read: create
+     * it in the cache instead of reading it from RAM first */
+#if defined(N64)
+    bool cc = ((uintptr_t)buf & 15) == 0 && ((uintptr_t)buf & 0xE0000000u) == 0x80000000u;
+#define RING_CREATE(p_) __asm__ volatile("cache 0x0D, 0(%0)" :: "r"(p_) : "memory")
+#else
+    bool cc = false;
+#define RING_CREATE(p_) ((void)(p_))
+#endif
 #define SQ_STEP(t, p, q, m) do { t -= (int)need; if (t <= 0) { \
         int s_ = t + p > 0 ? 1 : 1 + (-t) / p; t += s_ * p; q = (q + s_) & (m); } } while (0)
-    for (;;) {
-        uint32_t need = (uint32_t)(sl + 0xFFFF) >> 16;
-        if (need > pend || fs <= (int32_t)need) break;
-        fs -= (int32_t)need; pend -= need; sl -= (int32_t)(need << 16);
-        if (on0) SQ_STEP(t0, p0, q0, 7);
-        if (on1) SQ_STEP(t1, p1, q1, 7);
-        if (on2) SQ_STEP(t2, p2, q2, 31);
-        if (on3) {
-            t3 -= (int)need;
-            while (t3 <= 0) {
-                t3 += p3;
-                uint32_t x = (lfsr ^ (lfsr >> 1)) & 1;
-                lfsr = (lfsr >> 1) | (x << 14);
-                if (w7) lfsr = (lfsr & ~0x40u) | (x << 6);
-            }
-        }
-        int32_t il = (sqL[0][q0] + sqL[1][q1] + wvL[q2] + nzL[lfsr & 1]) << 8;
-        int32_t ir = (sqR[0][q0] + sqR[1][q1] + wvR[q2] + nzR[lfsr & 1]) << 8;
-        int32_t ol = il - hl, or_ = ir - hr;
-        hl = il - ((ol * 255) >> 8);
-        hr = ir - ((or_ * 255) >> 8);
-        ol >>= 8; or_ >>= 8;
-        ol = ol > 32767 ? 32767 : ol < -32768 ? -32768 : ol;
-        or_ = or_ > 32767 ? 32767 : or_ < -32768 ? -32768 : or_;
-        if (space) {
-            space--;
-            uint32_t i = (w & mask) * 2;
-            buf[i] = (int16_t)ol; buf[i + 1] = (int16_t)or_;
-            w++;
-        }
-        sl += step;
+#define APU_LOOP(MONO_) \
+    for (;;) { \
+        uint32_t need = (uint32_t)(sl + 0xFFFF) >> 16; \
+        if (need > pend || fs <= (int32_t)need) break; \
+        fs -= (int32_t)need; pend -= need; sl -= (int32_t)(need << 16); \
+        if (on0) SQ_STEP(t0, p0, q0, 7); \
+        if (on1) SQ_STEP(t1, p1, q1, 7); \
+        if (on2) SQ_STEP(t2, p2, q2, 31); \
+        if (on3) { \
+            t3 -= (int)need; \
+            while (t3 <= 0) { \
+                t3 += p3; \
+                uint32_t x = (lfsr ^ (lfsr >> 1)) & 1; \
+                lfsr = (lfsr >> 1) | (x << 14); \
+                if (w7) lfsr = (lfsr & ~0x40u) | (x << 6); \
+            } \
+        } \
+        int32_t il = (sqL[0][q0] + sqL[1][q1] + wvL[q2] + nzL[lfsr & 1]) << ((MONO_) ? 7 : 8); \
+        int32_t ol = il - hl, or_; \
+        hl = il - ((ol * 255) >> 8); \
+        ol >>= 8; \
+        ol = ol > 32767 ? 32767 : ol < -32768 ? -32768 : ol; \
+        if (MONO_) or_ = ol; \
+        else { \
+            int32_t ir = (sqR[0][q0] + sqR[1][q1] + wvR[q2] + nzR[lfsr & 1]) << 8; \
+            or_ = ir - hr; \
+            hr = ir - ((or_ * 255) >> 8); \
+            or_ >>= 8; \
+            or_ = or_ > 32767 ? 32767 : or_ < -32768 ? -32768 : or_; \
+        } \
+        if (space) { \
+            space--; \
+            uint32_t i = (w & mask) * 2; \
+            if (cc && !(w & 3) && space >= 3) RING_CREATE(&buf[i]); \
+            buf[i] = (int16_t)ol; buf[i + 1] = (int16_t)or_; \
+            w++; \
+        } \
+        sl += step; \
     }
+    /* separate loops: in the stereo one the mono case costs nothing */
+    if (mono) APU_LOOP(1)
+    else APU_LOOP(0)
+#undef APU_LOOP
+#undef RING_CREATE
 #undef SQ_STEP
+#undef MONO_MIX
+    if (mono) hr = hl;
     c0->timer = t0; c1->timer = t1; c2->timer = t2; c3->timer = t3;
     c0->pos = q0; c1->pos = q1; c2->pos = q2; c3->lfsr = (uint16_t)lfsr;
     g->fs_timer = fs; g->smp_left = sl; g->hp_l = hl; g->hp_r = hr;

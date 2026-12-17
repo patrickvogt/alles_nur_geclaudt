@@ -29,11 +29,12 @@ static GB_PLACED(gb_slot);
 static cart_info_t cart;
 static uint8_t *rom, *sram;
 static uint16_t gbfb[GB_W * GB_H] __attribute__((aligned(16)));
-static int16_t ring[RING_FRAMES * 2] __attribute__((unused));   /* kept with --no-audio: same memory layout */
+static int16_t ring[RING_FRAMES * 2] __attribute__((unused, aligned(16)));   /* kept with --no-audio: same memory layout */
 static bool smooth_filter = true;
 /* half frames: each drawn picture computes every other line (even and odd
  * lines alternate), the other lines come from the previous picture */
 static bool half_frames = false;
+static bool mono_audio = false;
 static int palette_idx = 0;
 
 static const uint8_t palettes[][4][3] = {
@@ -430,7 +431,7 @@ static bool pause_menu(void) {
     for (;;) {
         joypad_poll();
         joypad_buttons_t p = joypad_get_buttons_pressed(JOYPAD_PORT_1);
-        const int N = 7;
+        const int N = 8;
         if (p.d_down || p.c_down) sel = (sel + 1) % N;
         if (p.d_up || p.c_up) sel = (sel + N - 1) % N;
         if (p.b || p.l) { memcpy(gbfb, backup, sizeof backup); return true; }
@@ -462,6 +463,9 @@ static bool pause_menu(void) {
                 half_frames = !half_frames;
                 break;
             case 6:
+                mono_audio = !mono_audio;
+                break;
+            case 7:
                 if (gb.sram_dirty && p.a) {
                     if (!strcmp(msg, "A again = discard")) { memcpy(gbfb, backup, sizeof backup); return false; }
                     strcpy(msg, "A again = discard");
@@ -479,7 +483,7 @@ static bool pause_menu(void) {
         uint8_t *dst = s->buffer;
         for (int y = 0; y < GB_H; y++) memcpy(dst + y * s->stride, &gbfb[y * GB_W], GB_W * 2);
 
-        const char *items[7];
+        const char *items[8];
         char pal[24];
         snprintf(pal, sizeof pal, "Palette: %s", palette_names[palette_idx]);
         items[0] = "Resume";
@@ -488,13 +492,14 @@ static bool pause_menu(void) {
         items[3] = gb.cgb ? "Palette: (GBC)" : pal;
         items[4] = smooth_filter ? "Filter: smooth" : "Filter: sharp";
         items[5] = half_frames ? "Half frames: on" : "Half frames: off";
-        items[6] = "Main menu";
+        items[6] = mono_audio ? "Sound: mono" : "Sound: stereo";
+        items[7] = "Main menu";
         graphics_set_color(C(255, 210, 80), 0);
         graphics_draw_text(s, 4, 6, cart.title);
         for (int i = 0; i < N; i++) {
             graphics_set_color(i == sel ? C(120, 255, 140) : C(230, 230, 230), 0);
-            graphics_draw_text(s, 4, 24 + i * 12, i == sel ? ">" : " ");
-            graphics_draw_text(s, 14, 24 + i * 12, items[i]);
+            graphics_draw_text(s, 4, 22 + i * 11, i == sel ? ">" : " ");
+            graphics_draw_text(s, 14, 22 + i * 11, items[i]);
         }
         graphics_set_color(gb.sram_dirty ? C(255, 140, 100) : C(150, 150, 150), 0);
         graphics_draw_text(s, 4, 116, gb.sram_dirty ? "Not saved" : (cart.ram_size ? "Saved" : ""));
@@ -522,6 +527,7 @@ static void run_game(void) {
         joypad_buttons_t pressed = joypad_get_buttons_pressed(JOYPAD_PORT_1);
         joypad_inputs_t in = joypad_get_inputs(JOYPAD_PORT_1);
         gb.keys = read_keys(held, in);
+        gb.mono = mono_audio;   /* gb_reset clears it */
 
         if (pressed.l) {
             audio_off();

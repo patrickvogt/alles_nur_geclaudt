@@ -135,6 +135,7 @@ typedef struct gb {
     uint32_t abuf_len;      /* in stereo frames, power of two */
     volatile uint32_t abuf_w, abuf_r;
     int32_t hp_l, hp_r;     /* DC-removal filter state */
+    bool mono;              /* both sides get (left + right) / 2 */
 
     /* ---- input / misc ---- */
     uint8_t keys, prev_keys;
