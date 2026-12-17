@@ -107,6 +107,8 @@ typedef struct gb {
     bool stat_line;
     uint32_t lcd_off_clock;
     bool skip_render;
+    bool interlace;      /* draw only the lines with (ly & 1) == field */
+    uint8_t field;
     bool vram_lazy;      /* lines are drawn late: VRAM writes check render_due */
     uint8_t bgpal_dirty; /* CGB: BG palettes (bits) whose bgcol/bg_cpal2 are out of date */
     int32_t render_due;  /* CPU cycles after the last sync when the next line is drawn */
@@ -168,6 +170,9 @@ void gb_reset(gb_t *g);
  * effect at the next gb_init/gb_reset; GBC-only games (0xC0) ignore it. */
 void gb_set_dmg_mode(bool on);
 void gb_set_framebuffer(gb_t *g, uint16_t *fb, int stride_pixels);
+/* Half pictures (g->interlace): copies the lines with (y & 1) == parity of
+ * the previous picture src into dst (both GB_W x GB_H, stride in pixels) */
+void gb_copy_lines(uint16_t *dst, const uint16_t *src, int stride_pixels, int parity);
 /* Built with GB_NO_AUDIO (./build.sh --no-audio) no samples are made:
  * the sound registers still behave, gb_audio_read returns nothing. */
 void gb_set_audio(gb_t *g, uint32_t sample_rate, int16_t *ring, uint32_t ring_frames);

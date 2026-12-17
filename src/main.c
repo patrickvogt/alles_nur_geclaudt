@@ -31,6 +31,9 @@ static uint8_t *rom, *sram;
 static uint16_t gbfb[GB_W * GB_H] __attribute__((aligned(16)));
 static int16_t ring[RING_FRAMES * 2] __attribute__((unused));   /* kept with --no-audio: same memory layout */
 static bool smooth_filter = true;
+/* half frames: each drawn picture computes every other line (even and odd
+ * lines alternate), the other lines come from the previous picture */
+static bool half_frames = false;
 static int palette_idx = 0;
 
 static const uint8_t palettes[][4][3] = {
@@ -427,7 +430,7 @@ static bool pause_menu(void) {
     for (;;) {
         joypad_poll();
         joypad_buttons_t p = joypad_get_buttons_pressed(JOYPAD_PORT_1);
-        const int N = 6;
+        const int N = 7;
         if (p.d_down || p.c_down) sel = (sel + 1) % N;
         if (p.d_up || p.c_up) sel = (sel + N - 1) % N;
         if (p.b || p.l) { memcpy(gbfb, backup, sizeof backup); return true; }
@@ -456,6 +459,9 @@ static bool pause_menu(void) {
                 video_game_mode();
                 break;
             case 5:
+                half_frames = !half_frames;
+                break;
+            case 6:
                 if (gb.sram_dirty && p.a) {
                     if (!strcmp(msg, "A again = discard")) { memcpy(gbfb, backup, sizeof backup); return false; }
                     strcpy(msg, "A again = discard");
@@ -473,7 +479,7 @@ static bool pause_menu(void) {
         uint8_t *dst = s->buffer;
         for (int y = 0; y < GB_H; y++) memcpy(dst + y * s->stride, &gbfb[y * GB_W], GB_W * 2);
 
-        const char *items[6];
+        const char *items[7];
         char pal[24];
         snprintf(pal, sizeof pal, "Palette: %s", palette_names[palette_idx]);
         items[0] = "Resume";
@@ -481,13 +487,14 @@ static bool pause_menu(void) {
         items[2] = "Reset";
         items[3] = gb.cgb ? "Palette: (GBC)" : pal;
         items[4] = smooth_filter ? "Filter: smooth" : "Filter: sharp";
-        items[5] = "Main menu";
+        items[5] = half_frames ? "Half frames: on" : "Half frames: off";
+        items[6] = "Main menu";
         graphics_set_color(C(255, 210, 80), 0);
         graphics_draw_text(s, 4, 6, cart.title);
         for (int i = 0; i < N; i++) {
             graphics_set_color(i == sel ? C(120, 255, 140) : C(230, 230, 230), 0);
-            graphics_draw_text(s, 4, 26 + i * 14, i == sel ? ">" : " ");
-            graphics_draw_text(s, 14, 26 + i * 14, items[i]);
+            graphics_draw_text(s, 4, 24 + i * 12, i == sel ? ">" : " ");
+            graphics_draw_text(s, 14, 24 + i * 12, items[i]);
         }
         graphics_set_color(gb.sram_dirty ? C(255, 140, 100) : C(150, 150, 150), 0);
         graphics_draw_text(s, 4, 116, gb.sram_dirty ? "Not saved" : (cart.ram_size ? "Saved" : ""));
@@ -503,6 +510,7 @@ static void run_game(void) {
     video_game_mode();
     memset(gbfb, 0, sizeof gbfb);
     gb_set_framebuffer(&gb, gbfb, GB_W);
+    last_frame = NULL;   /* video_game_mode() made new surfaces */
     audio_on();
 
     const uint64_t frame_ticks = (uint64_t)TICKS_PER_SECOND * GB_CYCLES_PER_FRAME / GB_CLOCK;
@@ -537,6 +545,9 @@ static void run_game(void) {
         surface_t *s = display_try_get();
         uint16_t *target = s ? (uint16_t *)CachedAddr(s->buffer) : NULL;
         if (target) gb_set_framebuffer(&gb, target, (int)(s->stride / 2));
+        /* half frames need the previous picture for the other lines */
+        gb.interlace = half_frames && target && last_frame && last_frame != target && last_stride == (int)(s->stride / 2);
+        if (gb.interlace) gb.field ^= 1;
         for (int i = 0; i < todo; i++) {
             gb.skip_render = !target || i != todo - 1;
             gb_run_frame(&gb);
@@ -546,6 +557,7 @@ static void run_game(void) {
         }
         if (turbo) next = get_ticks();
         if (s) {
+            if (gb.interlace) gb_copy_lines(target, last_frame, last_stride, !gb.field);
             data_cache_hit_writeback(target, s->stride * GB_H);
             display_show(s);
             last_frame = target;

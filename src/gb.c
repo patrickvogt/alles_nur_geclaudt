@@ -714,7 +714,7 @@ static void render_line(gb_t *g) {
     int wx = g->io[0x4B] - 7, wy = g->io[0x4A];
     bool win = (lcdc & 0x20) && wy <= ly && wx < GB_W && (g->cgb || (lcdc & 1));
 
-    if (g->skip_render || !g->fb) {
+    if (g->skip_render || !g->fb || (g->interlace && (ly & 1) != g->field)) {
         if (win) g->wly++;
         return;
     }
@@ -1762,6 +1762,16 @@ void gb_bench_apu_write(gb_t *g, uint8_t reg, uint8_t v) { apu_write(g, reg, v);
 void gb_bench_apu_sync(gb_t *g) { apu_sync(g); }
 
 void gb_set_framebuffer(gb_t *g, uint16_t *fb, int stride) { g->fb = fb; g->fb_stride = stride; }
+
+void gb_copy_lines(uint16_t *dst, const uint16_t *src, int stride, int parity) {
+    typedef uint64_t u64_alias __attribute__((may_alias));
+    for (int y = parity; y < GB_H; y += 2) {
+        u64_alias *d = (u64_alias *)(dst + y * stride);
+        const u64_alias *s = (const u64_alias *)(src + y * stride);
+        cache_create_row(dst + y * stride);
+        for (int i = 0; i < GB_W / 4; i += 4) { uint64_t a = s[i], b = s[i + 1], c = s[i + 2], e = s[i + 3]; d[i] = a; d[i + 1] = b; d[i + 2] = c; d[i + 3] = e; }
+    }
+}
 
 void gb_set_audio(gb_t *g, uint32_t rate, int16_t *ring, uint32_t frames) {
 #ifdef GB_NO_AUDIO

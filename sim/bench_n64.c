@@ -8,6 +8,7 @@
  *
  * modes: 1 cpu  2 full  3 render(worst, DMG)  4 renderbg  5 rendercgb(worst)  6 apu  7 present
  *        8 render only (the ROM's screen after 60 frames)  9 full, frames skipped
+ *        10 like 2, half pictures (every other line, alternating, the rest copied)
  * 2 - 9 - 8 = what drawing costs besides the drawing itself (PPU events)
  */
 #include <stddef.h>
@@ -92,7 +93,7 @@ void bench_main(void) {
     int mode = (int)params.mode, frames = (int)params.frames;
     uint32_t steps = 0, halted = 0, cyc = 0;
 
-    if (mode == 1 || mode == 2 || mode == 8 || mode == 9) {
+    if (mode == 1 || mode == 2 || mode == 8 || mode == 9 || mode == 10) {
         uint8_t *rom = (uint8_t *)(uintptr_t)params.rom_addr;
         uint32_t ss = gb_header_ram_size(rom);
 #ifdef BENCH_DMG_MODE   /* BENCH_CFLAGS=-DBENCH_DMG_MODE: 0x80 games as Game Boy games */
@@ -103,7 +104,10 @@ void bench_main(void) {
         if (mode != 1) gb_set_audio(&g, ANG_AUDIO_RATE, ring, 4096);
         g.skip_render = mode == 1 || mode == 9;
         for (int i = 0; i < (mode == 8 ? 60 : frames); i++) {
+            uint16_t *cur = (i & 1) ? vifb : fb, *prev = (i & 1) ? fb : vifb;
+            if (mode == 10) { g.interlace = true; g.field = (uint8_t)(i & 1); gb_set_framebuffer(&g, cur, GB_W); }
             run_on_stack(gb_run_frame, &g, ROM_STACK);
+            if (mode == 10) gb_copy_lines(cur, prev, GB_W, !(i & 1));
             gb_audio_read(&g, abuf, 1024);
         }
         if (mode == 8) {
