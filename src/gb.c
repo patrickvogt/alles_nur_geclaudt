@@ -54,6 +54,7 @@ static void render_flush(gb_t *g);
 static bool sl_on;
 static uint8_t sl_n[144], sl_idx[144][10];
 static void pal_log_write(gb_t *g, uint8_t r, uint8_t v);
+static int rdp_batch(gb_t *g, int *kp);
 
 /* ======================================================================
  * Cartridge header
@@ -2026,7 +2027,7 @@ static __attribute__((noinline)) void render_flush(gb_t *g) {
         }
     }
     sl_on = true;
-    for (int n = 0; n < defer_n; n++) {
+    for (int n = g->rdp ? rdp_batch(g, &k) : 0; n < defer_n; n++) {
         int line = defer_first + n;
         for (; k < pal_log_n && pal_log[k].line <= line; k++) pal_apply(g, pal_log[k].reg, pal_log[k].idx, pal_log[k].v);
         g->ly = (uint8_t)line;
@@ -2170,4 +2171,382 @@ static __attribute__((noinline)) void apu_run(gb_t *g, uint32_t *pendp) {
     g->fs_timer = fs; g->smp_left = sl; g->hp_l = hl; g->hp_r = hr;
     g->abuf_w = w;
     *pendp = pend;
+}
+
+/* ======================================================================
+ * RDP renderer
+ * ==================================================================== */
+/* With g->rdp, render_flush turns its batch of lines into RDP commands
+ * instead of pixels. The tiles of a BG/window tile row and the sprite rows
+ * become CI8 texels (palette * 4 + colour), so one rectangle draws a whole
+ * row of tiles whatever their palettes; the colours are in the TLUT, which
+ * is reloaded whenever a palette changes (games change them on every line).
+ * TLUT: 0-31 BG, 32-63 sprites (colour 0 transparent through alpha
+ * compare). Where the BG is drawn over sprites, it is drawn once more with
+ * entries 0-31 reloaded with colour 0 transparent. TMEM: the BG tile row
+ * at 0, the window one after it (together at most 22 tiles), sprite rows
+ * at 1408. Syncs follow libdragon's autosync rules. */
+static uint64_t *rq;              /* commands */
+static int rq_n, rq_cap;          /* in 64-bit words */
+static uint8_t *rs;               /* staging: textures, palettes */
+static uint32_t rs_n, rs_cap, rs_phys;
+static uint32_t rq_used;          /* autosync: resources in use since their sync */
+static uint64_t r_spread[256];    /* tile row byte -> 8 bytes 0/1, leftmost pixel first */
+static uint8_t r_rev[256];        /* bit reverse (x flip) */
+static uint16_t r_tl[64] __attribute__((aligned(16)));   /* TLUT as loaded */
+
+#define R_TILE(n) (1u << (n))
+#define R_TMEM (1u << 8)
+#define R_PIPE (1u << 16)
+#define R_CMD(id) ((uint64_t)(id) << 56)
+#define REP8(v) ((uint64_t)(v) * 0x0101010101010101ull)
+enum { R_FMT_RGBA16 = 2, R_FMT_CI8 = 9, R_FMT_I4 = 16 };
+enum { T_BG = 0, T_WIN = 1, T_SPR = 2, T_TLUT2 = 6, T_TLUT = 7 };
+#define R_SPR_TMEM 1408
+#define R_SPR_PITCH 80
+#define R_TRANSP REP8(32)          /* a sprite colour 0 */
+
+#if defined(N64)
+static inline void line_create(void *p) { __asm__ volatile("cache 0x0D, 0(%0)" :: "r"(p) : "memory"); }
+#else
+static inline void line_create(void *p) { (void)p; }
+#endif
+
+static inline void rq_put(uint64_t w) {
+    if (!(rq_n & 1)) line_create(&rq[rq_n]);
+    rq[rq_n++] = w;
+}
+/* a resource is changed: sync first if it may still be in use */
+static void rq_change(uint32_t res) {
+    res &= rq_used;
+    if (!res) return;
+    if (res & 0xFF) { rq_put(R_CMD(0x28)); rq_used &= ~0xFFu; }      /* SYNC_TILE */
+    if (res & 0xFF00) { rq_put(R_CMD(0x26)); rq_used &= ~0xFF00u; }  /* SYNC_LOAD */
+    if (res & R_PIPE) { rq_put(R_CMD(0x27)); rq_used &= ~R_PIPE; }   /* SYNC_PIPE */
+}
+static uint8_t *rs_alloc(uint32_t size) {
+    uint8_t *p = rs + rs_n;
+    size = (size + 15) & ~15u;
+    for (uint32_t i = 0; i < size; i += 16) line_create(p + i);
+    rs_n += size;
+    return p;
+}
+static void r_set_tile(int tile, int fmt, int tmem, int pitch) {
+    rq_change(R_TILE(tile));
+    rq_put(R_CMD(0x35) | (uint64_t)fmt << 51 | (uint64_t)(pitch >> 3) << 41 | (uint64_t)(tmem >> 3) << 32
+           | (uint32_t)tile << 24 | 1u << 19 | 1u << 9);
+}
+static void r_tex_image(const void *p, int fmt, int width) {
+    rq_change(R_PIPE);
+    rq_put(R_CMD(0x3D) | (uint64_t)fmt << 51 | (uint64_t)(width - 1) << 32
+           | ((rs_phys + (uint32_t)((const uint8_t *)p - rs)) & 0x1FFFFFF));
+}
+/* rows t0..t1-1 of a CI8 image (width texels, row t0 at p) into a tile */
+static void r_load_tile(int tile, const uint8_t *p, int width, int t0, int t1) {
+    r_tex_image(p - t0 * width, R_FMT_CI8, width);
+    rq_change(R_TMEM | R_TILE(tile));
+    rq_used |= R_TILE(tile);
+    rq_put(R_CMD(0x34) | (uint64_t)(t0 * 4) << 32 | (uint32_t)tile << 24
+           | (uint32_t)((width - 1) * 4) << 12 | (uint32_t)((t1 - 1) * 4));
+}
+static void r_rect(int tile, int x0, int y0, int x1, int y1, int s, int t) {
+    rq_used |= R_PIPE | R_TILE(tile) | R_TMEM;
+    rq_put(R_CMD(0x24) | (uint64_t)(x1 * 4) << 44 | (uint64_t)(y1 * 4) << 32 | (uint32_t)tile << 24
+           | (uint32_t)(x0 * 4) << 12 | (uint32_t)(y0 * 4));
+    rq_put((uint64_t)(uint16_t)(s * 32) << 48 | (uint64_t)(uint16_t)(t * 32) << 32 | 1u << 26 | 1u << 10);
+}
+/* TLUT entries base..base+n-1 (base 0 or 32) from r_tl; clear0: the BG
+ * colours 0 transparent */
+static void r_tlut(int base, int n, bool clear0) {
+    uint64_t *p = (uint64_t *)rs_alloc((uint32_t)n * 2);
+    const uint64_t *s = (const uint64_t *)&r_tl[base];
+    for (int i = 0; i < (n + 3) / 4; i++) p[i] = s[i];
+    if (clear0) {
+        uint16_t *q = (uint16_t *)p;
+        for (int i = 0; i < 32; i += 4) q[i] &= (uint16_t)~1u;
+    }
+    int tile = base ? T_TLUT2 : T_TLUT;
+    r_tex_image(p, R_FMT_RGBA16, 256 + 4);
+    rq_change(R_TMEM);
+    rq_used |= R_TILE(tile);
+    rq_put(R_CMD(0x30) | (uint32_t)tile << 24 | (uint32_t)(n - 1) << 14);
+}
+
+static inline uint64_t r_row(const uint8_t *tb, int xflip, uint64_t base) {
+    unsigned lo = tb[0], hi = tb[1];
+    if (xflip) { lo = r_rev[lo]; hi = r_rev[hi]; }
+    return r_spread[lo] | (r_spread[hi] << 1) | base;
+}
+
+/* state of the batch being drawn */
+static struct {
+    int scx, wx, wxs, bgend, nbg, nwin, h, y0, bgt, wt;
+    bool cgb, win, prio_on, uns, bg_prio, win_prio;
+    uint8_t bgpr[24], wpr[24];   /* tiles with the BG priority attribute */
+} rb;
+
+/* rows ta..tb of tile row R (map columns c0..c0+n-1) into tile `tile` */
+static void r_band(gb_t *g, int tile, uint16_t map, int R, int c0, int n, int ta, int tb, uint8_t *pr, bool *anypr) {
+    int pitch = n * 8;
+    uint8_t *dst = rs_alloc((uint32_t)((tb - ta + 1) * pitch));
+    uint64_t *o0 = (uint64_t *)dst - ta * n;   /* row 0 (not allocated if ta > 0) */
+    const uint8_t *mr = &g->vram[0][map + R * 32], *ar = &g->vram[1][map + R * 32];
+    bool any = false;
+    for (int j = 0; j < n; j++) {
+        int c = (c0 + j) & 31;
+        uint8_t ti = mr[c], a = rb.cgb ? ar[c] : 0;
+        const uint8_t *tb0 = &g->vram[(a >> 3) & 1][rb.uns ? ti * 16 : 0x1000 + (int8_t)ti * 16];
+        uint64_t base = REP8((a & 7) * 4);
+        int xf = a & 0x20;
+        pr[j] = a & 0x80;
+        any |= pr[j] != 0;
+        uint64_t *o = o0 + j;
+        if (a & 0x40) for (int r = ta; r <= tb; r++) o[r * n] = r_row(&tb0[(7 - r) * 2], xf, base);
+        else for (int r = ta; r <= tb; r++) o[r * n] = r_row(&tb0[r * 2], xf, base);
+    }
+    *anypr = any;
+    r_load_tile(tile, dst, pitch, ta, tb + 1);
+}
+
+/* BG/window over x0..x1-1, lines ya..yb-1 (in the current segment), drawn
+ * with the TLUT's colour 0 transparent; prio_only: only tiles with the
+ * priority attribute */
+static void r_over_part(int tile, int x0, int x1, int ya, int yb, int soff, int t, const uint8_t *pr, bool prio_only) {
+    if (!prio_only) { r_rect(tile, x0, ya, x1, yb, x0 + soff, t); return; }
+    for (int x = x0; x < x1; ) {
+        int s = x + soff, xe = x + 8 - (s & 7);
+        if (xe > x1) xe = x1;
+        if (pr[s >> 3]) r_rect(tile, x, ya, xe, yb, s, t);
+        x = xe;
+    }
+}
+static void r_over(int x0, int x1, int ya, int yb, bool prio_only) {
+    int b1 = x1 < rb.bgend ? x1 : rb.bgend;
+    if (x0 < b1 && (!prio_only || rb.bg_prio))
+        r_over_part(T_BG, x0, b1, ya, yb, rb.scx & 7, rb.bgt + ya - rb.y0, rb.bgpr, prio_only);
+    if (rb.win) {
+        int w0 = x0 > rb.wxs ? x0 : rb.wxs;
+        if (w0 < x1 && (!prio_only || rb.win_prio))
+            r_over_part(T_WIN, w0, x1, ya, yb, -rb.wx, rb.wt + ya - rb.y0, rb.wpr, prio_only);
+    }
+}
+
+/* the sprites of lines y0..y1-1 (um: their OAM bits, at most 10); ov: then
+ * the BG where it is over them (BG priority, ov is false if no sprite needs
+ * it); returns true if the TLUT was changed for that */
+static bool r_sprites(gb_t *g, int y0, int y1, uint64_t um, const uint64_t *lm, bool ov) {
+    int list[10], n = 0;
+    for (int i = 0; um; i++, um >>= 1) if (um & 1) list[n++] = i;
+    if (!rb.cgb) {   /* DMG: lower X first, then lower OAM index */
+        for (int i = 1; i < n; i++) {
+            int t = list[i], j = i - 1;
+            while (j >= 0 && g->oam[list[j] * 4 + 1] > g->oam[t * 4 + 1]) { list[j + 1] = list[j]; j--; }
+            list[j + 1] = t;
+        }
+    }
+    int rows = y1 - y0, h = rb.h;
+    uint8_t *dst = rs_alloc((uint32_t)(rows * R_SPR_PITCH));
+    bool behind = false;
+    for (int j = 0; j < n; j++) {
+        const uint8_t *o = &g->oam[list[j] * 4];
+        int sy = o[0] - 16, tile = h == 16 ? o[2] & 0xFE : o[2], a = o[3];
+        const uint8_t *tb0 = &g->vram[rb.cgb ? (a >> 3) & 1 : 0][tile * 16];
+        uint64_t base = REP8(32 + (rb.cgb ? (a & 7) : ((a >> 4) & 1)) * 4);
+        uint64_t bit = 1ull << list[j];
+        behind |= (a & 0x80) != 0;
+        for (int r = 0; r < rows; r++) {
+            int y = y0 + r, row = y - sy;
+            uint64_t v = R_TRANSP;
+            if (lm[y] & bit) {
+                if (a & 0x40) row = h - 1 - row;
+                v = r_row(&tb0[row * 2], a & 0x20, base);
+            }
+            ((uint64_t *)(dst + r * R_SPR_PITCH))[j] = v;
+        }
+    }
+    r_load_tile(T_SPR, dst, R_SPR_PITCH, 0, rows);
+    bool tl = false;
+    /* lowest priority first; with BG priority: sprites behind the BG, the
+     * BG over them, the other sprites, the BG tiles that have priority */
+    for (int pass = 0; pass < 2; pass++) {
+        for (int j = n - 1; j >= 0; j--) {
+            const uint8_t *o = &g->oam[list[j] * 4];
+            if ((ov && (o[3] & 0x80)) != (pass == 0)) continue;
+            int sy = o[0] - 16, sx = o[1] - 8;
+            int ya = sy > y0 ? sy : y0, yb = sy + h < y1 ? sy + h : y1;
+            int xa = sx > 0 ? sx : 0, xb = sx + 8 < GB_W ? sx + 8 : GB_W;
+            r_rect(T_SPR, xa, ya, xb, yb, j * 8 + xa - sx, ya - y0);
+        }
+        if (!ov) continue;
+        bool need = pass == 0 ? behind : rb.cgb && (rb.bg_prio || (rb.win && rb.win_prio));
+        if (!need) continue;
+        if (!tl) { r_tlut(0, 32, true); tl = true; }
+        for (int j = n - 1; j >= 0; j--) {
+            const uint8_t *o = &g->oam[list[j] * 4];
+            if (((o[3] & 0x80) != 0) != (pass == 0)) continue;
+            int sy = o[0] - 16, sx = o[1] - 8;
+            int ya = sy > y0 ? sy : y0, yb = sy + h < y1 ? sy + h : y1;
+            int xa = sx > 0 ? sx : 0, xb = sx + 8 < GB_W ? sx + 8 : GB_W;
+            r_over(xa, xb, ya, yb, pass == 1);
+        }
+    }
+    return tl;
+}
+
+/* render_flush's batch as RDP commands; returns the number of lines done
+ * (the rest is drawn on the CPU: buffers full, or DMG with the BG off) */
+static __attribute__((noinline)) int rdp_batch(gb_t *g, int *kp) {
+    int first = defer_first, last = defer_first + defer_n - 1;
+    uint8_t lcdc = g->io[0x40];
+    rb.cgb = g->cgb;
+    if (!rq || (!rb.cgb && !(lcdc & 1))) return 0;
+    int k = *kp;
+    int scx = g->io[0x43], scy = g->io[0x42], wx = g->io[0x4B] - 7, wy = g->io[0x4A];
+    bool winen = (lcdc & 0x20) && wx < GB_W;
+    uint16_t bgmap = (lcdc & 0x08) ? 0x1C00 : 0x1800, wmap = (lcdc & 0x40) ? 0x1C00 : 0x1800;
+    rb.scx = scx; rb.wx = wx; rb.wxs = wx < 0 ? 0 : wx; rb.h = (lcdc & 4) ? 16 : 8;
+    rb.prio_on = !rb.cgb || (lcdc & 1);
+    rb.uns = lcdc & 0x10;
+
+    /* colours */
+    if (rb.cgb) {
+        for (int i = 0; i < 32; i++) {
+            r_tl[i] = cgb_color(g->bgpal, i);
+            r_tl[32 + i] = cgb_color(g->objpal, i) & ((i & 3) ? 0xFFFF : 0xFFFE);
+        }
+    } else {
+        for (int i = 0; i < 4; i++) {
+            r_tl[i] = g->dmg_pal[(g->io[0x47] >> (i * 2)) & 3] | 1;
+            r_tl[32 + i] = g->dmg_pal[(g->io[0x48] >> (i * 2)) & 3] & (i ? 0xFFFF : 0xFFFE);
+            r_tl[36 + i] = g->dmg_pal[(g->io[0x49] >> (i * 2)) & 3] & (i ? 0xFFFF : 0xFFFE);
+        }
+    }
+    int bg_hi = 31, ob_hi = 31;   /* TLUT entries 0..bg_hi, 32..32+ob_hi to reload */
+
+    /* sprites on screen per line (bits: OAM index), at most 10 a line */
+    uint64_t lm[144], bm = 0;   /* bm: sprites behind the BG */
+    for (int i = 0; i < 40; i++) if (g->oam[i * 4 + 3] & 0x80) bm |= 1ull << i;
+    for (int y = first; y <= last; y++) {
+        uint64_t m = 0;
+        for (int i = 0; i < sl_n[y]; i++) {
+            int idx = sl_idx[y][i], sx = g->oam[idx * 4 + 1] - 8;
+            if (sx > -8 && sx < GB_W) m |= 1ull << idx;
+        }
+        lm[y] = m;
+    }
+
+    r_set_tile(T_SPR, R_FMT_CI8, R_SPR_TMEM, R_SPR_PITCH);
+    r_set_tile(T_TLUT, R_FMT_I4, 0x800, 256 + 8);
+    r_set_tile(T_TLUT2, R_FMT_I4, 0x800 + 32 * 8, 256 + 8);
+    int ws = -1, bgR = -1, wR = -1;
+    /* sprites that need no BG over them are drawn later, for up to 8 lines
+     * at once (lines pend0..pend1-1): before the OBJ colours change */
+    int pend0 = -1, pend1 = 0;
+    uint64_t pum = 0;
+#define FLUSH_SPR() do { if (pend0 >= 0) { r_sprites(g, pend0, pend1, pum, lm, false); pend0 = -1; pum = 0; } } while (0)
+    int y = first;
+    while (y <= last) {
+        /* room for a segment at worst */
+        if (rq_n + 224 > rq_cap || rs_n + 2560 > rs_cap) break;
+        for (; k < pal_log_n && pal_log[k].line <= y; k++) {
+            int r = pal_log[k].reg, i = pal_log[k].idx >> 1;
+            pal_apply(g, (uint8_t)r, pal_log[k].idx, pal_log[k].v);
+            if (r == 0x69) {
+                r_tl[i] = cgb_color(g->bgpal, i);
+                if (i > bg_hi) bg_hi = i;
+            } else {
+                FLUSH_SPR();
+                r_tl[32 + i] = cgb_color(g->objpal, i) & ((i & 3) ? 0xFFFF : 0xFFFE);
+                if (i > ob_hi) ob_hi = i;
+            }
+        }
+        bool win = winen && wy <= y;
+        if (win != ws) {   /* layout of the tile rows in TMEM */
+            ws = win;
+            rb.win = win;
+            rb.bgend = win ? rb.wxs : GB_W;
+            rb.nbg = rb.bgend > 0 ? ((scx & 7) + rb.bgend + 7) >> 3 : 0;
+            rb.nwin = win ? ((GB_W - 1 - wx) >> 3) + 1 : 0;
+            if (rb.nbg) r_set_tile(T_BG, R_FMT_CI8, 0, rb.nbg * 8);
+            if (rb.nwin) r_set_tile(T_WIN, R_FMT_CI8, rb.nbg * 64, rb.nwin * 8);
+            bgR = wR = -1;
+        }
+        int bl = (scy + y) & 255, R = bl >> 3, t = bl & 7;
+        int wl = g->wly, WR = wl >> 3, wt = wl & 7;
+        /* the segment: lines y..y1-1, drawn with the same TLUT and tile rows */
+        uint64_t um = lm[y];
+        int y1 = y + 1;
+        while (y1 <= last && y1 - y < 8) {
+            if (k < pal_log_n && pal_log[k].line <= y1) break;   /* palettes change */
+            if (winen && (wy <= y1) != win) break;
+            if ((((scy + y1) & 255) >> 3) != R) break;
+            if (win && ((wl + y1 - y) >> 3) != WR) break;
+            uint64_t nm = um | lm[y1];
+            if (nm != um && __builtin_popcountll(nm) > 10) break;
+            um = nm;
+            y1++;
+        }
+        if (bg_hi >= 0) { r_tlut(0, bg_hi + 1, false); bg_hi = -1; }
+        if (ob_hi >= 0) { r_tlut(32, ob_hi + 1, false); ob_hi = -1; }
+        int rest = last - y;
+        if (rb.nbg && R != bgR) {
+            r_band(g, T_BG, bgmap, R, scx >> 3, rb.nbg, t, t + rest < 7 ? t + rest : 7, rb.bgpr, &rb.bg_prio);
+            bgR = R;
+        }
+        if (win && WR != wR) {
+            r_band(g, T_WIN, wmap, WR, 0, rb.nwin, wt, wt + rest < 7 ? wt + rest : 7, rb.wpr, &rb.win_prio);
+            wR = WR;
+        }
+        if (rb.bgend > 0) r_rect(T_BG, 0, y, rb.bgend, y1, scx & 7, t);
+        if (win) r_rect(T_WIN, rb.wxs, y, GB_W, y1, rb.wxs - wx, wt);
+        if (um) {
+            bool ov = rb.prio_on && ((um & bm) || (rb.cgb && ((rb.nbg && rb.bg_prio) || (win && rb.win_prio))));
+            if (ov) {
+                FLUSH_SPR();
+                rb.y0 = y; rb.bgt = t; rb.wt = wt;
+                if (r_sprites(g, y, y1, um, lm, true)) bg_hi = 31;
+            } else {
+                if (pend0 >= 0 && (y != pend1 || y1 - pend0 > 8 || __builtin_popcountll(pum | um) > 10)) FLUSH_SPR();
+                if (pend0 < 0) pend0 = y;
+                pend1 = y1;
+                pum |= um;
+            }
+        }
+        if (win) g->wly += y1 - y;
+        y = y1;
+    }
+    FLUSH_SPR();
+#undef FLUSH_SPR
+    *kp = k;
+    return y - first;
+}
+
+void gb_rdp_begin(gb_t *g, uint64_t *cmd, int cmd_words, uint8_t *stage, uint32_t stage_phys, uint32_t stage_bytes) {
+    static bool init;
+    if (!init) {
+        for (int v = 0; v < 256; v++) {
+            uint8_t *p = (uint8_t *)&r_spread[v];
+            int rv = 0;
+            for (int i = 0; i < 8; i++) {
+                p[i] = (uint8_t)((v >> (7 - i)) & 1);
+                if (v & (1 << i)) rv |= 0x80 >> i;
+            }
+            r_rev[v] = (uint8_t)rv;
+        }
+        init = true;
+    }
+    (void)g;
+    rq = cmd; rq_cap = cmd_words; rq_n = 0;
+    rs = stage; rs_cap = stage_bytes; rs_n = 0; rs_phys = stage_phys;
+    /* nothing from before may still use what the commands change */
+    rq_used = 0;
+    rq_put(R_CMD(0x27)); rq_put(R_CMD(0x28)); rq_put(R_CMD(0x26));
+}
+
+int gb_rdp_end(gb_t *g, uint32_t *stage_used) {
+    (void)g;
+    int n = rq_n > 3 ? rq_n : 0;
+    if (stage_used) *stage_used = rs_n;
+    rq = NULL;
+    return n;
 }

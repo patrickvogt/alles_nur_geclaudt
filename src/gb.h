@@ -111,6 +111,7 @@ typedef struct gb {
     uint8_t field;
     bool vram_lazy;      /* lines are drawn late: VRAM writes check render_due */
     uint8_t bgpal_dirty; /* CGB: BG palettes (bits) whose bgcol/bg_cpal2 are out of date */
+    bool rdp;            /* drawn frames become RDP commands (gb_rdp_begin) */
     int32_t render_due;  /* CPU cycles after the last sync when the next line is drawn */
     uint16_t *fb;
     int fb_stride;       /* in pixels */
@@ -174,6 +175,15 @@ void gb_set_framebuffer(gb_t *g, uint16_t *fb, int stride_pixels);
 /* Half pictures (g->interlace): copies the lines with (y & 1) == parity of
  * the previous picture src into dst (both GB_W x GB_H, stride in pixels) */
 void gb_copy_lines(uint16_t *dst, const uint16_t *src, int stride_pixels, int parity);
+/* RDP renderer (g->rdp): the lines of the next drawn frame become RDP
+ * commands in cmd (at most cmd_words), with their textures and palettes in
+ * stage (stage_phys: its RDRAM address; both 16-byte aligned, written
+ * through the cache). Lines it cannot do are drawn into the framebuffer as
+ * usual. gb_rdp_end returns the number of command words (0: nothing for
+ * the RDP) and the staging bytes used; the commands expect 1-cycle mode
+ * with TLUT (RGBA16), alpha compare and the texture as combiner output. */
+void gb_rdp_begin(gb_t *g, uint64_t *cmd, int cmd_words, uint8_t *stage, uint32_t stage_phys, uint32_t stage_bytes);
+int gb_rdp_end(gb_t *g, uint32_t *stage_used);
 /* Built with GB_NO_AUDIO (./build.sh --no-audio) no samples are made:
  * the sound registers still behave, gb_audio_read returns nothing. */
 void gb_set_audio(gb_t *g, uint32_t sample_rate, int16_t *ring, uint32_t ring_frames);

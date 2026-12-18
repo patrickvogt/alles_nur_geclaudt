@@ -8,14 +8,14 @@ SECTIONS {
   .params : { KEEP(*(.params)) }
   . = 0x80000440;
   .text : { *(.text.start) *(.text*) }
-  . = 0x80020000;
+  . = 0x80040000;
   .rodata : { *(.rodata*) }
   .data : {
     *(.data*)
     _gp = ALIGN(16) + 0x7FF0;
     *(.sdata*) *(.lit8) *(.lit4)
   }
-  . = 0x80030000;
+  . = 0x80050000;
   .bss : { *(.sbss*) *(.scommon) *(.bss*) *(COMMON) }
   /DISCARD/ : { *(.MIPS.abiflags) *(.reginfo) *(.pdr) *(.comment) *(.gnu.attributes) *(.mdebug*) *(.debug*) }
 }

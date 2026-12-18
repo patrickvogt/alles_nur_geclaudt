@@ -10,6 +10,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <malloc.h>
 #include "gb.h"
 #include "cart.h"
 
@@ -35,6 +36,7 @@ static bool smooth_filter = true;
  * lines alternate), the other lines come from the previous picture */
 static bool half_frames = false;
 static bool mono_audio = false;
+static bool rdp_render = false;   /* draw with the RDP (pause menu "Renderer") */
 static int palette_idx = 0;
 
 static const uint8_t palettes[][4][3] = {
@@ -54,7 +56,11 @@ static void video_menu_mode(void) {
     display_init(RESOLUTION_320x240, DEPTH_16_BPP, 2, GAMMA_NONE, FILTERS_RESAMPLE);
 }
 
+static void rdp_forget_surfaces(void);
+
 static void video_game_mode(void) {
+    rspq_wait();   /* no RDP work may still use the old surfaces */
+    rdp_forget_surfaces();
     display_close();
     /* Init with the default 4:3 output: libdragon's aspect-ratio border
      * calculation produces negative borders (and an out-of-range VI scale)
@@ -341,6 +347,41 @@ static bool main_menu(void) {
 }
 
 /* ----------------------------------------------------------------------
+ * RDP renderer buffers: one set per surface, so a set is only reused when
+ * the RDP is done with it (the surface has been shown and given back)
+ * -------------------------------------------------------------------- */
+#define RDP_SETS 3
+#define RDP_CMD_WORDS 8192
+#define RDP_STAGE_BYTES (96 * 1024)
+static uint64_t *rdp_cmd[RDP_SETS];
+static uint8_t *rdp_stage[RDP_SETS];
+static void *rdp_owner[RDP_SETS];
+
+static void rdp_forget_surfaces(void) {
+    for (int i = 0; i < RDP_SETS; i++) rdp_owner[i] = NULL;
+}
+
+/* the buffer set of surface s, -1 if there is none (out of memory) */
+static int rdp_slot(surface_t *s) {
+    if (!rdp_cmd[0]) {
+        for (int i = 0; i < RDP_SETS; i++) {
+            rdp_cmd[i] = memalign(16, RDP_CMD_WORDS * 8);
+            rdp_stage[i] = memalign(16, RDP_STAGE_BYTES);
+            if (!rdp_cmd[i] || !rdp_stage[i]) {
+                for (int j = 0; j <= i; j++) { free(rdp_cmd[j]); free(rdp_stage[j]); rdp_cmd[j] = NULL; rdp_stage[j] = NULL; }
+                rdp_render = false;
+                return -1;
+            }
+        }
+    }
+    for (int i = 0; i < RDP_SETS; i++) if (rdp_owner[i] == s->buffer) return i;
+    for (int i = 0; i < RDP_SETS; i++) if (!rdp_owner[i]) { rdp_owner[i] = s->buffer; return i; }
+    rdp_forget_surfaces();   /* surfaces changed */
+    rdp_owner[0] = s->buffer;
+    return 0;
+}
+
+/* ----------------------------------------------------------------------
  * in-game
  * -------------------------------------------------------------------- */
 /* The emulator renders straight into the VI framebuffer (cached view), so no
@@ -423,15 +464,18 @@ static bool pause_menu(void) {
     int sel = 0;
     char msg[24] = "";
     static uint16_t backup[GB_W * GB_H];
-    if (last_frame)
+    rspq_wait();   /* the RDP may still be drawing the last picture */
+    if (last_frame) {
+        data_cache_hit_invalidate(last_frame, (unsigned long)last_stride * 2 * GB_H);
         for (int y = 0; y < GB_H; y++) memcpy(&backup[y * GB_W], &last_frame[y * last_stride], GB_W * 2);
+    }
     else
         memset(backup, 0, sizeof backup);
     last_frame = NULL;   /* surfaces get reused by the menu */
     for (;;) {
         joypad_poll();
         joypad_buttons_t p = joypad_get_buttons_pressed(JOYPAD_PORT_1);
-        const int N = 8;
+        const int N = 9;
         if (p.d_down || p.c_down) sel = (sel + 1) % N;
         if (p.d_up || p.c_up) sel = (sel + N - 1) % N;
         if (p.b || p.l) { memcpy(gbfb, backup, sizeof backup); return true; }
@@ -466,6 +510,9 @@ static bool pause_menu(void) {
                 mono_audio = !mono_audio;
                 break;
             case 7:
+                rdp_render = !rdp_render;
+                break;
+            case 8:
                 if (gb.sram_dirty && p.a) {
                     if (!strcmp(msg, "A again = discard")) { memcpy(gbfb, backup, sizeof backup); return false; }
                     strcpy(msg, "A again = discard");
@@ -483,7 +530,7 @@ static bool pause_menu(void) {
         uint8_t *dst = s->buffer;
         for (int y = 0; y < GB_H; y++) memcpy(dst + y * s->stride, &gbfb[y * GB_W], GB_W * 2);
 
-        const char *items[8];
+        const char *items[9];
         char pal[24];
         snprintf(pal, sizeof pal, "Palette: %s", palette_names[palette_idx]);
         items[0] = "Resume";
@@ -493,7 +540,8 @@ static bool pause_menu(void) {
         items[4] = smooth_filter ? "Filter: smooth" : "Filter: sharp";
         items[5] = half_frames ? "Half frames: on" : "Half frames: off";
         items[6] = mono_audio ? "Sound: mono" : "Sound: stereo";
-        items[7] = "Main menu";
+        items[7] = rdp_render ? "Renderer: RDP" : "Renderer: CPU";
+        items[8] = "Main menu";
         graphics_set_color(C(255, 210, 80), 0);
         graphics_draw_text(s, 4, 6, cart.title);
         for (int i = 0; i < N; i++) {
@@ -502,9 +550,9 @@ static bool pause_menu(void) {
             graphics_draw_text(s, 14, 22 + i * 11, items[i]);
         }
         graphics_set_color(gb.sram_dirty ? C(255, 140, 100) : C(150, 150, 150), 0);
-        graphics_draw_text(s, 4, 116, gb.sram_dirty ? "Not saved" : (cart.ram_size ? "Saved" : ""));
+        graphics_draw_text(s, 4, 121, gb.sram_dirty ? "Not saved" : (cart.ram_size ? "Saved" : ""));
         graphics_set_color(C(255, 255, 255), 0);
-        graphics_draw_text(s, 4, 130, msg);
+        graphics_draw_text(s, 4, 133, msg);
         data_cache_hit_writeback(s->buffer, s->stride * GB_H);
         display_show(s);
         feed_audio();
@@ -551,8 +599,12 @@ static void run_game(void) {
         surface_t *s = display_try_get();
         uint16_t *target = s ? (uint16_t *)CachedAddr(s->buffer) : NULL;
         if (target) gb_set_framebuffer(&gb, target, (int)(s->stride / 2));
-        /* half frames need the previous picture for the other lines */
-        gb.interlace = half_frames && target && last_frame && last_frame != target && last_stride == (int)(s->stride / 2);
+        int slot = rdp_render && target ? rdp_slot(s) : -1;
+        gb.rdp = slot >= 0;
+        if (gb.rdp) gb_rdp_begin(&gb, rdp_cmd[slot], RDP_CMD_WORDS, rdp_stage[slot], PhysicalAddr(rdp_stage[slot]), RDP_STAGE_BYTES);
+        /* half frames need the previous picture for the other lines (not
+         * with the RDP: it draws all lines anyway) */
+        gb.interlace = !gb.rdp && half_frames && target && last_frame && last_frame != target && last_stride == (int)(s->stride / 2);
         if (gb.interlace) gb.field ^= 1;
         for (int i = 0; i < todo; i++) {
             gb.skip_render = !target || i != todo - 1;
@@ -564,11 +616,27 @@ static void run_game(void) {
         if (turbo) next = get_ticks();
         if (s) {
             if (gb.interlace) gb_copy_lines(target, last_frame, last_stride, !gb.field);
-            data_cache_hit_writeback(target, s->stride * GB_H);
-            display_show(s);
+            data_cache_hit_writeback(target, s->stride * GB_H);   /* lines drawn on the CPU */
+            uint32_t staged = 0;
+            int words = gb.rdp ? gb_rdp_end(&gb, &staged) : 0;
+            if (words) {
+                data_cache_hit_writeback(rdp_cmd[slot], (unsigned long)words * 8);
+                data_cache_hit_writeback(rdp_stage[slot], staged);
+                rdpq_attach(s, NULL);
+                rdpq_set_mode_standard();
+                rdpq_mode_tlut(TLUT_RGBA16);
+                rdpq_mode_alphacompare(1);
+                rdpq_mode_combiner(RDPQ_COMBINER_TEX);
+                rdpq_mode_dithering(DITHER_NONE_NONE);
+                rdpq_exec(rdp_cmd[slot], words * 8);
+                rdpq_detach_show();
+            } else {
+                display_show(s);
+            }
             last_frame = target;
             last_stride = (int)(s->stride / 2);
         }
+        gb.rdp = false;
     }
     audio_off();
 }
@@ -584,6 +652,7 @@ int main(void) {
     joypad_init();
     timer_init();
     display_init(RESOLUTION_320x240, DEPTH_16_BPP, 2, GAMMA_NONE, FILTERS_RESAMPLE);
+    rdpq_init();
 
     for (;;) {
         if (main_menu()) run_game();
