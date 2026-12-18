@@ -12,6 +12,10 @@ function perFrame(mode, n1, n2, withRom) {
 const cpu = perFrame(1, 60, 360, true), full = perFrame(2, 60, 360, true), fullSkip = perFrame(9, 60, 360, true);
 const scr = perFrame(8, 10, 70, true);   // drawing the ROM's own screen
 const rbg = perFrame(4, 10, 70), rw = perFrame(3, 10, 70), rc = perFrame(5, 10, 70);
+// the same scenes drawn by the RDP: the CPU only makes the commands
+const sub = (a, b) => Object.fromEntries(Object.keys(a).map(k => [k, a[k] - b[k]]));
+const rdp = m => sub(perFrame(10 + m, 10, 70), perFrame(20 + m, 10, 70));
+const dbg = rdp(4), dw = rdp(3), dc = rdp(5);
 const apu = perFrame(6, 10, 70), pr = perFrame(7, 10, 70);
 
 // miss penalties in CPU cycles [D-miss, dirty writeback, I-miss]
@@ -24,17 +28,20 @@ const HZ = 93.75e6, BUS = 0.95;   // ~5% lost to RCP bus traffic (VI/AI DMA)
 const presentCost = process.env.WITH_COPY ? pr : { cycles: 0, dmiss: 0, dwb: 0, imiss: 0 };
 
 console.log('Cost per GB frame (million cycles, medium assumption):');
-for (const [n, o] of Object.entries({ 'CPU 100% busy': cpu, 'Render BG only': rbg, 'Render worst DMG': rw, 'Render worst GBC': rc, 'Audio': apu, 'Present (copy)': pr }))
+for (const [n, o] of Object.entries({ 'CPU 100% busy': cpu, 'Render BG only': rbg, 'Render worst DMG': rw, 'Render worst GBC': rc, 'RDP, BG only': dbg, 'RDP, worst DMG': dw, 'RDP, worst GBC': dc, 'Audio': apu, 'Present (copy)': pr }))
   console.log('  ' + n.padEnd(16), (C(o, S.medium) / 1e6).toFixed(3).padStart(6), ` (insn ${(o.insn / 1e6).toFixed(3)}M, D-miss ${Math.round(o.dmiss)})`);
 console.log('  ' + 'Drawn frame +'.padEnd(16), (drawExtra(S.medium) / 1e6).toFixed(3).padStart(6), ' (PPU events, at 100% CPU)');
 // scenarios: [CPU busy fraction (x2 for double speed), render workload]
-const sc = {
-  'Worst case: cpu_instrs (100% CPU)': [1.0, rbg],
-  'Game, CPU 30%, simple graphics': [0.3, rbg],
-  'Game, CPU 50%, heavy graphics': [0.5, rw],
-  'GBC game, CPU 50%, heavy graphics': [0.5, rc],
-  'GBC Double Speed, CPU 50%': [1.0, rc],
-};
+const scenarios = (bg, worst, worstGbc) => ({
+  'Worst case: cpu_instrs (100% CPU)': [1.0, bg],
+  'Game, CPU 30%, simple graphics': [0.3, bg],
+  'Game, CPU 50%, heavy graphics': [0.5, worst],
+  'GBC game, CPU 50%, heavy graphics': [0.5, worstGbc],
+  'GBC Double Speed, CPU 50%': [1.0, worstGbc],
+});
+const MAX_SKIP = 8;   // MAX_FRAMES_PER_PICTURE in main.c
+for (const [renderer, sc] of [['RDP', scenarios(dbg, dw, dc)], ['CPU', scenarios(rbg, rw, rc)]]) {
+console.log(`\n=== Renderer: ${renderer} ===`);
 const GBFPS = 59.73;
 console.log('\nWithout frame skipping (every frame drawn), frames/s:');
 console.log('Scenario                              opt.  medium  pess.   (target 59.7)');
@@ -48,7 +55,8 @@ for (const [n, [busy, rend]] of Object.entries(sc)) {
   const logic = busy * C(cpu, s) + C(apu, s), draw = C(rend, s) + busy * drawExtra(s) + C(presentCost, s);
   let speed, shown;
   if (GBFPS * logic + GBFPS * draw <= B) { speed = 1; shown = GBFPS; }
-  else if (GBFPS * logic + GBFPS / 4 * draw <= B) { speed = 1; shown = (B - GBFPS * logic) / draw; }
-  else { const f = B / (logic + draw / 4); speed = f / GBFPS; shown = f / 4; }
+  else if (GBFPS * logic + GBFPS / MAX_SKIP * draw <= B) { speed = 1; shown = (B - GBFPS * logic) / draw; }
+  else { const f = B / (logic + draw / MAX_SKIP); speed = f / GBFPS; shown = f / MAX_SKIP; }
   console.log(n.padEnd(36), (Math.min(speed, 1) * 100).toFixed(0).padStart(6) + ' %', shown.toFixed(0).padStart(14));
+}
 }

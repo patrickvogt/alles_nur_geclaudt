@@ -11,6 +11,8 @@
  *        10 like 2, half pictures (every other line, alternating, the rest copied)
  *        11 like 2, drawn by the RDP (only the commands are made, nothing runs them)
  *        12 like 11, half pictures (the RDP copies the other lines)
+ *        13 14 15 the scenes of 3 4 5 as whole frames drawn by the RDP, GB CPU halted
+ *        23 24 25 the same with the frames skipped (13 - 23 = cost of the drawing)
  * mode + 200: mono sound
  * 2 - 9 - 8 = what drawing costs besides the drawing itself (PPU events)
  */
@@ -138,6 +140,19 @@ void bench_main(void) {
             g.wly = 0;
             for (int y = 0; y < GB_H; y++) { g.ly = y; gb_bench_render_line(&g); }
         }
+    } else if ((mode >= 13 && mode <= 15) || (mode >= 23 && mode <= 25)) {
+        int scene = mode % 10;
+        dummy_rom[0x100] = 0x76; dummy_rom[0x101] = 0x18; dummy_rom[0x102] = 0xFD;   /* halt / jr -3 */
+        stress_state(scene != 4, scene == 5);
+        g.rdp = mode < 20;
+        g.skip_render = mode >= 20;
+        for (int i = 0; i < frames; i++) {
+            if (g.rdp) gb_rdp_begin(&g, rdp_cmd, RDP_CMD_WORDS, rdp_stage, (uint32_t)(uintptr_t)rdp_stage & 0x1FFFFFFF, sizeof rdp_stage);
+            run_on_stack(gb_run_frame, &g, ROM_STACK);
+            if (g.rdp) steps = (uint32_t)gb_rdp_end(&g, &cyc);   /* command words, staging bytes */
+        }
+        params.out0 = steps; params.out1 = cyc;
+        return;
     } else if (mode == 6) {
         stress_state(0, 0);
         gb_set_audio(&g, ANG_AUDIO_RATE, ring, 4096);
