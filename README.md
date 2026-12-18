@@ -3,13 +3,14 @@
 Author: Claude
 Tester: Soy
 
-(who cares about Riemann, RSA-2048 or P?=NP, the really important stuff is to unlock our obscure childhood accessories for our obscure gaming consoles - that's what AI was made for)
+(who cares about Riemann, RSA-2048 or P?=NP; the really important stuff is to unlock our obscure childhood accessories for our obscure gaming consoles - that's what AI was made for)
 
 **Version 0.31415**
 
 An N64 ROM that reads a **real Game Boy or Game Boy Color cartridge** through the **Transfer Pak** and plays it on the Nintendo 64.
 
-Info: The N64 might be too slow for some GBC games, or more (human) tinkering could be necessary. Try to use --no-audio during the build process to check if a broken/slowed-down game is even running without audio in GBC mode. GB/GBC combo cartridges can boot in either GB or GBC mode (default: GBC mode), but you can force the cartridge to start in GB mode (see below).
+Info: The N64 might be too slow for some GBC games, or more (human) tinkering could be necessary. Try using `--no-audio` during the build process to check whether a broken/slowed-down game even runs without audio in GBC mode. If even this does not help, you can try "Half frames" in the pause menu, which redraws only every other line of each picture (the rest comes from the previous one) but introduces an interlacing-like combing effect (acceptable if the background is static and only some sprites are moving).
+GB/GBC combo cartridges can boot in either GB or GBC mode (default: GBC mode), but you can force the cartridge to start in GB mode (see below).
 
 The Transfer Pak was originally meant only to let a few N64 games (e.g. Pokémon Stadium) read data from certain Game Boy games. ANG uses it as a reader for any cartridge:
 
@@ -22,7 +23,9 @@ The Transfer Pak was originally meant only to let a few N64 games (e.g. Pokémon
 
 - Game Boy (DMG) and Game Boy Color, including double-speed mode, VRAM/WRAM banks, HDMA and color palettes
 - Cartridge types: ROM only, MBC1, MBC2, MBC3 (with clock), MBC5
-- Sound: 4 channels, 32 kHz stereo
+- Sound: 4 channels, 32 kHz, stereo or mono
+- Graphics drawn by the N64's graphics chip (RDP) by default, or by the CPU (slower)
+- Optional half frames: only every other line is redrawn per picture, for games that are too slow otherwise
 - Writes save data back to the cartridge, checking that the same cartridge is still inserted and verifying the result by reading it back
 - 4 color palettes for Game Boy games, smooth or sharp image filter, turbo button
 - GB/GBC combo cartridges start in color by default; Z in the main menu starts them as Game Boy games instead: no colors, but faster (no double speed)
@@ -33,7 +36,7 @@ The Transfer Pak was originally meant only to let a few N64 games (e.g. Pokémon
 **You need:**
 - a Nintendo 64 (NTSC or PAL)
 - an N64 flash cartridge, e.g. **EverDrive 64**, **SummerCart64** or **64drive**
-- a **Transfer Pak** and an original controller (most third-party controllers don't work with the Transfer Pak, do your research before even putting it into your third-party controller!)
+- a **Transfer Pak** and an original controller (most third-party controllers don't work with the Transfer Pak; do your research before even putting it into your third-party controller!)
 - a Game Boy or Game Boy Color cartridge (EverDrive GB and other menu-based flash cards don't work, or you might only be able to play the last flashed game)
 - for games larger than 2 MiB (e.g. bigger GBC games) also the **Expansion Pak**
 
@@ -58,11 +61,11 @@ The Transfer Pak was originally meant only to let a few N64 games (e.g. Pokémon
 | L                      | Pause menu           |
 | R (hold)               | Turbo / fast-forward |
 
-Pause menu: Resume, Save to cartridge, Reset, Palette, Filter, Main menu.
+Pause menu: Resume, Save to cartridge, Reset, Palette (only for GB games), Filter (sharp/smooth), Half frames (off/on), Sound (stereo/mono), Render (RDP/CPU (slow)), Main menu.
 
 ### Testing in an emulator
 
-Tested with **ares** (v148 or later). Under *Nintendo 64 → Controller Port 1 → Pak → Transfer Pak* insert a Game Boy ROM as the cartridge, **after** loading the N64 ROM (ares resets the pak when a ROM is loaded). Assign keys under *Settings → Input → Virtual Gamepads*. Ares seems to be quite accurate. Same performance issues as on real hardware
+Tested with **ares** (v148 or later). Under *Nintendo 64 → Controller Port 1 → Pak → Transfer Pak* insert a Game Boy ROM as the cartridge, **after** loading the N64 ROM (ares resets the pak when a ROM is loaded). Assign keys under *Settings → Input → Virtual Gamepads*. Ares seems to be quite accurate: it shows the same performance issues as real hardware.
 
 Project64 does not display ROMs built with libdragon at all and only reports "Unknown memory action".
 
@@ -111,15 +114,18 @@ build.sh         build script
 
 ## Performance
 
-The N64 CPU (93.75 MHz) is tight for a Game Boy emulator, so the emulator core is optimized for the N64's caches. `sim/` contains a simulator of the VR4300 (instruction and data cache, pipeline stalls) that runs the ROM build's own emulator object (`build/gb.o`). Estimates with a medium assumption for memory latency:
+The N64 CPU (93.75 MHz) is tight for a Game Boy emulator, so the emulator core is optimized for the N64's caches. `sim/` contains a simulator of the VR4300 (instruction and data cache, pipeline stalls) that runs the ROM build's own emulator object (`build/gb.o`). Estimated frames per second if every frame is drawn, with a medium assumption for memory latency (full speed needs about 60; anything above that is headroom):
 
-| Scenario                                  | Game speed | Displayed frames/s |
-|-------------------------------------------|-----------:|-------------------:|
-| Game, CPU 30 % busy, simple graphics      | 100 %      | 60                 |
-| Game, CPU 50 %, heavy graphics            | 100 %      | 60                 |
-| GBC game, CPU 50 %, heavy graphics        | 100 %      | 60                 |
-| Constant CPU load (test program)          | 100 %      | 60                 |
-| GBC double speed, CPU 50 %                | 100 %      | ~41                |
+| Scenario                                          | RDP renderer | CPU renderer |
+|---------------------------------------------------|-------------:|-------------:|
+| GB Game, CPU 30 % busy, simple graphics           | 159          | 130          |
+| GB Game, CPU 50 %, heavy graphics                 | 105          | 81           |
+| GBC game, CPU 50 %, heavy graphics                | 102          | 72           |
+| Constant CPU load (test program)                  | 92           | 81           |
+| GBC double speed, CPU 50 %                        | 76           | 58           |
+| Das Geheimnis der Happy Hippo-Insel, title screen | 53           | 46           |
+
+The first five rows are modelled from single measurements, the last one is measured with the game itself (with half frames: 58 with the RDP, 52 with the CPU). These are estimates: real games can be slower on the console.
 
 When time gets short, ANG skips drawing single frames; game logic and sound keep running at the original speed. On PAL TVs (50 Hz) about every sixth frame is dropped anyway.
 
@@ -149,18 +155,20 @@ sh sim/placement.sh cpu_instrs.gb      # try all positions for the emulator stat
 
 ## Incompatibility List (probably lots of later GBC titles)
 
+Try whether "Half frames: on" in the pause menu a) is acceptable and b) helps to make the game at least playable.
+
 | Game (Region)                               | GB/C | YYYY | Size  | Note                              |
 |---------------------------------------------|-----:|-----:|------:|----------------------------------:|
 | Das Geheimnis der Happy Hippo-Insel (G)     | GBC  | 2001 | 1 MiB | kind of playable, sound distorted |
-| Donkey Kong Country (W)                     | GBC  | 2000 | 4 MiB | Unplayable, hickups               |
+| Donkey Kong Country (W)                     | GBC  | 2000 | 4 MiB | Unplayable, hiccups               |
 
 ## History (a.k.a. standing on the shoulders of giants)
 - Super GB Booster and similar devices were released back in the day to play GB games without audio on the N64.
 - TransferBoy (https://github.com/joeldipops/TransferBoy) tries to achieve the same goal. I didn't test it - the README mentions a performance of ~10 fps. It seems to have been abandoned for the time being.
-- According to a German YouTuber (https://www.youtube.com/watch?v=2vGGkFmnuow) there is a (ROM) patch for Pokémon Stadium on the N64 to allow all GB(C) games to be loaded (and played) within its emulator and 18 of 25 games worked in his initial test. Unfortunately nearly all of the GBC games and Wario Blast were not working (maybe SGB features?) - this game seems to work with this repo. Maybe he didn't use the Expansion Pak.
+- According to a German YouTuber (https://www.youtube.com/watch?v=2vGGkFmnuow) there is a (ROM) patch for Pokémon Stadium on the N64 to allow all GB(C) games to be loaded (and played) within its emulator, and 18 of 25 games worked in his initial test. Unfortunately, nearly all of the GBC games and Wario Blast were not working (maybe SGB features?) - the latter seems to work with this repo. Maybe he didn't use the Expansion Pak.
 - So the idea to 'unlock' the full potential of the Transfer Pak was definitely not new.
 
 Also found:
-- gb64 (https://github.com/lambertjamesd/gb64) and gb64-next (https://github.com/UsaRandom/gb64-next/) (based on gb64) embed a gb/gbc rom into a N64 rom and play the gb/gbc rom immediately. They both seem to have problems with the roms mentioned under 'Incompatibility List'.
+- gb64 (https://github.com/lambertjamesd/gb64) and gb64-next (https://github.com/UsaRandom/gb64-next/) (based on gb64) embed a GB/GBC ROM into an N64 ROM and play the GB/GBC ROM immediately. They both seem to have problems with the ROMs mentioned under 'Incompatibility List'.
 
 If you can make it better, fork and/or copy it.
