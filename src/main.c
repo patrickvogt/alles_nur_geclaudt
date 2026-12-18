@@ -31,12 +31,12 @@ static cart_info_t cart;
 static uint8_t *rom, *sram;
 static uint16_t gbfb[GB_W * GB_H] __attribute__((aligned(16)));
 static int16_t ring[RING_FRAMES * 2] __attribute__((unused, aligned(16)));   /* kept with --no-audio: same memory layout */
-static bool smooth_filter = true;
+static bool smooth_filter = false;
 /* half frames: each drawn picture computes every other line (even and odd
  * lines alternate), the other lines come from the previous picture */
 static bool half_frames = false;
 static bool mono_audio = false;
-static bool rdp_render = false;   /* draw with the RDP (pause menu "Renderer") */
+static bool rdp_render = true;   /* draw with the RDP (pause menu "Render") */
 static int palette_idx = 0;
 
 static const uint8_t palettes[][4][3] = {
@@ -57,6 +57,7 @@ static void video_menu_mode(void) {
 }
 
 static void rdp_forget_surfaces(void);
+static void rdp_free_buffers(void);
 
 static void video_game_mode(void) {
     rspq_wait();   /* no RDP work may still use the old surfaces */
@@ -303,6 +304,7 @@ static bool main_menu(void) {
 
     /* ---- load ---- */
     free(rom); free(sram);
+    rdp_free_buffers();
     rom = malloc(cart.rom_size);
     sram = cart.ram_size ? malloc(cart.ram_size < 0x800 ? 0x800 : cart.ram_size) : NULL;
     if (!rom || (cart.ram_size && !sram)) { snprintf(status_msg, sizeof status_msg, "Not enough memory"); return false; }
@@ -359,6 +361,16 @@ static void *rdp_owner[RDP_SETS];
 
 static void rdp_forget_surfaces(void) {
     for (int i = 0; i < RDP_SETS; i++) rdp_owner[i] = NULL;
+}
+
+/* between games: the next ROM may need the room */
+static void rdp_free_buffers(void) {
+    rspq_wait();
+    for (int i = 0; i < RDP_SETS; i++) {
+        free(rdp_cmd[i]); free(rdp_stage[i]);
+        rdp_cmd[i] = NULL; rdp_stage[i] = NULL;
+    }
+    rdp_forget_surfaces();
 }
 
 /* the buffer set of surface s, -1 if there is none (out of memory) */
@@ -540,7 +552,7 @@ static bool pause_menu(void) {
         items[4] = smooth_filter ? "Filter: smooth" : "Filter: sharp";
         items[5] = half_frames ? "Half frames: on" : "Half frames: off";
         items[6] = mono_audio ? "Sound: mono" : "Sound: stereo";
-        items[7] = rdp_render ? "Renderer: RDP" : "Renderer: CPU";
+        items[7] = rdp_render ? "Render: RDP" : "Render: CPU (slow)";
         items[8] = "Main menu";
         graphics_set_color(C(255, 210, 80), 0);
         graphics_draw_text(s, 4, 6, cart.title);
