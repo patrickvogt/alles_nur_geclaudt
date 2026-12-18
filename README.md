@@ -62,7 +62,7 @@ Pause menu: Resume, Save to cartridge, Reset, Palette, Filter, Main menu.
 
 ### Testing in an emulator
 
-Tested with **ares** (v148 or later). Under *Nintendo 64 ? Controller Port 1 ? Pak ? Transfer Pak* insert a Game Boy ROM as the cartridge, **after** loading the N64 ROM (ares resets the pak when a ROM is loaded). Assign keys under *Settings ? Input ? Virtual Gamepads*. Ares seems to be quite accurate. Same performance issues as on real hardware
+Tested with **ares** (v148 or later). Under *Nintendo 64 → Controller Port 1 → Pak → Transfer Pak* insert a Game Boy ROM as the cartridge, **after** loading the N64 ROM (ares resets the pak when a ROM is loaded). Assign keys under *Settings → Input → Virtual Gamepads*. Ares seems to be quite accurate. Same performance issues as on real hardware
 
 Project64 does not display ROMs built with libdragon at all and only reports "Unknown memory action".
 
@@ -157,7 +157,7 @@ sh sim/placement.sh cpu_instrs.gb      # try all positions for the emulator stat
 ## History (a.k.a. standing on the shoulders of giants)
 - Super GB Booster and similar devices were released back in the day to play GB games without audio on the N64.
 - TransferBoy (https://github.com/joeldipops/TransferBoy) tries to achieve the same goal. I didn't test it - the README mentions a performance of ~10 fps. It seems to have been abandoned for the time being.
-- According to a German YouTuber (https://www.youtube.com/watch?v=2vGGkFmnuow) there is a (ROM) patch for Pok?n Stadium on the N64 to allow all GB(C) games to be loaded (and played) within its emulator and 18 of 25 games worked in his initial test. Unfortunately nearly all of the GBC games and Wario Blast were not working (maybe SGB features?) - this game seems to work with this repo. Maybe he didn't use the Expansion Pak.
+- According to a German YouTuber (https://www.youtube.com/watch?v=2vGGkFmnuow) there is a (ROM) patch for Pokémon Stadium on the N64 to allow all GB(C) games to be loaded (and played) within its emulator and 18 of 25 games worked in his initial test. Unfortunately nearly all of the GBC games and Wario Blast were not working (maybe SGB features?) - this game seems to work with this repo. Maybe he didn't use the Expansion Pak.
 - So the idea to 'unlock' the full potential of the Transfer Pak was definitely not new.
 
 Also found:
