@@ -5,7 +5,7 @@ Tester: Soy
 
 (who cares about Riemann, RSA-2048 or P?=NP, the really important stuff is to unlock our obscure childhood accessories for our obscure gaming consoles - that's what AI was made for)
 
-**Version 0.3141**
+**Version 0.31415**
 
 An N64 ROM that reads a **real Game Boy or Game Boy Color cartridge** through the **Transfer Pak** and plays it on the Nintendo 64.
 

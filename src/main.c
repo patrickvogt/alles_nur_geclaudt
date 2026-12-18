@@ -14,7 +14,7 @@
 #include "gb.h"
 #include "cart.h"
 
-#define ANG_VERSION "v0.3141"
+#define ANG_VERSION "v0.31415"
 #ifndef ANG_AUDIO_RATE
 #define ANG_AUDIO_RATE 32000   /* 22050 with ./build.sh --audio-rate-low */
 #endif
