@@ -602,9 +602,8 @@ static void run_game(void) {
         int slot = rdp_render && target ? rdp_slot(s) : -1;
         gb.rdp = slot >= 0;
         if (gb.rdp) gb_rdp_begin(&gb, rdp_cmd[slot], RDP_CMD_WORDS, rdp_stage[slot], PhysicalAddr(rdp_stage[slot]), RDP_STAGE_BYTES);
-        /* half frames need the previous picture for the other lines (not
-         * with the RDP: it draws all lines anyway) */
-        gb.interlace = !gb.rdp && half_frames && target && last_frame && last_frame != target && last_stride == (int)(s->stride / 2);
+        /* half frames need the previous picture for the other lines */
+        gb.interlace = half_frames && target && last_frame && last_frame != target && last_stride == (int)(s->stride / 2);
         if (gb.interlace) gb.field ^= 1;
         for (int i = 0; i < todo; i++) {
             gb.skip_render = !target || i != todo - 1;
@@ -615,20 +614,35 @@ static void run_game(void) {
         }
         if (turbo) next = get_ticks();
         if (s) {
-            if (gb.interlace) gb_copy_lines(target, last_frame, last_stride, !gb.field);
+            /* with the RDP the last picture may still be (partly) in the
+             * RDP's hands: then the RDP copies the other lines too */
+            if (gb.interlace && !gb.rdp) gb_copy_lines(target, last_frame, last_stride, !gb.field);
             data_cache_hit_writeback(target, s->stride * GB_H);   /* lines drawn on the CPU */
             uint32_t staged = 0;
             int words = gb.rdp ? gb_rdp_end(&gb, &staged) : 0;
-            if (words) {
-                data_cache_hit_writeback(rdp_cmd[slot], (unsigned long)words * 8);
-                data_cache_hit_writeback(rdp_stage[slot], staged);
+            if (gb.rdp && (words || gb.interlace)) {
                 rdpq_attach(s, NULL);
-                rdpq_set_mode_standard();
-                rdpq_mode_tlut(TLUT_RGBA16);
-                rdpq_mode_alphacompare(1);
-                rdpq_mode_combiner(RDPQ_COMBINER_TEX);
-                rdpq_mode_dithering(DITHER_NONE_NONE);
-                rdpq_exec(rdp_cmd[slot], words * 8);
+                /* half pictures: the image of one half's lines (stride doubled) */
+                surface_t half = surface_make((uint8_t *)s->buffer + gb.field * s->stride, FMT_RGBA16, GB_W, GB_H / 2, s->stride * 2);
+                if (gb.interlace) {
+                    int o = !gb.field;
+                    surface_t dst = surface_make((uint8_t *)s->buffer + o * s->stride, FMT_RGBA16, GB_W, GB_H / 2, s->stride * 2);
+                    surface_t src = surface_make((uint8_t *)last_frame + o * s->stride, FMT_RGBA16, GB_W, GB_H / 2, s->stride * 2);
+                    rdpq_set_color_image(&dst);
+                    rdpq_set_mode_copy(false);
+                    rdpq_tex_blit(&src, 0, 0, NULL);
+                }
+                if (words) {
+                    data_cache_hit_writeback(rdp_cmd[slot], (unsigned long)words * 8);
+                    data_cache_hit_writeback(rdp_stage[slot], staged);
+                    rdpq_set_color_image(gb.interlace ? &half : s);
+                    rdpq_set_mode_standard();
+                    rdpq_mode_tlut(TLUT_RGBA16);
+                    rdpq_mode_alphacompare(1);
+                    rdpq_mode_combiner(RDPQ_COMBINER_TEX);
+                    rdpq_mode_dithering(DITHER_NONE_NONE);
+                    rdpq_exec(rdp_cmd[slot], words * 8);
+                }
                 rdpq_detach_show();
             } else {
                 display_show(s);

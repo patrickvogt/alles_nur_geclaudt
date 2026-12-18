@@ -2249,11 +2249,23 @@ static void r_load_tile(int tile, const uint8_t *p, int width, int t0, int t1) {
     rq_put(R_CMD(0x34) | (uint64_t)(t0 * 4) << 32 | (uint32_t)tile << 24
            | (uint32_t)((width - 1) * 4) << 12 | (uint32_t)((t1 - 1) * 4));
 }
-static void r_rect(int tile, int x0, int y0, int x1, int y1, int s, int t) {
+/* half pictures (g->interlace): only the lines with (y & 1) == r_field are
+ * drawn, into an image of those lines (line y is its line y >> 1) */
+static bool r_il;
+static int r_field;
+/* the rect in output lines y0..y1-1; dt: texture rows per output line */
+static void r_rect_out(int tile, int x0, int y0, int x1, int y1, int s, int t, int dt) {
     rq_used |= R_PIPE | R_TILE(tile) | R_TMEM;
     rq_put(R_CMD(0x24) | (uint64_t)(x1 * 4) << 44 | (uint64_t)(y1 * 4) << 32 | (uint32_t)tile << 24
            | (uint32_t)(x0 * 4) << 12 | (uint32_t)(y0 * 4));
-    rq_put((uint64_t)(uint16_t)(s * 32) << 48 | (uint64_t)(uint16_t)(t * 32) << 32 | 1u << 26 | 1u << 10);
+    rq_put((uint64_t)(uint16_t)(s * 32) << 48 | (uint64_t)(uint16_t)(t * 32) << 32 | 1u << 26 | (uint32_t)dt << 10);
+}
+/* GB lines y0..y1-1, texture row t at line y0, one texture row per GB line */
+static void r_rect(int tile, int x0, int y0, int x1, int y1, int s, int t) {
+    if (!r_il) { r_rect_out(tile, x0, y0, x1, y1, s, t, 1); return; }
+    int fa = y0 + ((y0 ^ r_field) & 1);   /* first line drawn */
+    if (fa >= y1) return;
+    r_rect_out(tile, x0, fa >> 1, x1, (fa >> 1) + ((y1 - fa + 1) >> 1), s, t + fa - y0, 2);
 }
 /* TLUT entries base..base+n-1 (base 0 or 32) from r_tl; clear0: the BG
  * colours 0 transparent */
@@ -2292,6 +2304,7 @@ static void r_band(gb_t *g, int tile, uint16_t map, int R, int c0, int n, int ta
     uint64_t *o0 = (uint64_t *)dst - ta * n;   /* row 0 (not allocated if ta > 0) */
     const uint8_t *mr = &g->vram[0][map + R * 32], *ar = &g->vram[1][map + R * 32];
     bool any = false;
+    int st = r_il ? 2 : 1;   /* half pictures: rows ta, ta + 2, ... (the others are not read) */
     for (int j = 0; j < n; j++) {
         int c = (c0 + j) & 31;
         uint8_t ti = mr[c], a = rb.cgb ? ar[c] : 0;
@@ -2301,8 +2314,8 @@ static void r_band(gb_t *g, int tile, uint16_t map, int R, int c0, int n, int ta
         pr[j] = a & 0x80;
         any |= pr[j] != 0;
         uint64_t *o = o0 + j;
-        if (a & 0x40) for (int r = ta; r <= tb; r++) o[r * n] = r_row(&tb0[(7 - r) * 2], xf, base);
-        else for (int r = ta; r <= tb; r++) o[r * n] = r_row(&tb0[r * 2], xf, base);
+        if (a & 0x40) for (int r = ta; r <= tb; r += st) o[r * n] = r_row(&tb0[(7 - r) * 2], xf, base);
+        else for (int r = ta; r <= tb; r += st) o[r * n] = r_row(&tb0[r * 2], xf, base);
     }
     *anypr = any;
     r_load_tile(tile, dst, pitch, ta, tb + 1);
@@ -2344,7 +2357,8 @@ static bool r_sprites(gb_t *g, int y0, int y1, uint64_t um, const uint64_t *lm, 
             list[j + 1] = t;
         }
     }
-    int rows = y1 - y0, h = rb.h;
+    int st = r_il ? 2 : 1;   /* half pictures: strip row r is line y0 + 2r */
+    int rows = (y1 - y0 + st - 1) / st, h = rb.h;
     uint8_t *dst = rs_alloc((uint32_t)(rows * R_SPR_PITCH));
     bool behind = false;
     for (int j = 0; j < n; j++) {
@@ -2355,7 +2369,7 @@ static bool r_sprites(gb_t *g, int y0, int y1, uint64_t um, const uint64_t *lm, 
         uint64_t bit = 1ull << list[j];
         behind |= (a & 0x80) != 0;
         for (int r = 0; r < rows; r++) {
-            int y = y0 + r, row = y - sy;
+            int y = y0 + r * st, row = y - sy;
             uint64_t v = R_TRANSP;
             if (lm[y] & bit) {
                 if (a & 0x40) row = h - 1 - row;
@@ -2375,7 +2389,12 @@ static bool r_sprites(gb_t *g, int y0, int y1, uint64_t um, const uint64_t *lm, 
             int sy = o[0] - 16, sx = o[1] - 8;
             int ya = sy > y0 ? sy : y0, yb = sy + h < y1 ? sy + h : y1;
             int xa = sx > 0 ? sx : 0, xb = sx + 8 < GB_W ? sx + 8 : GB_W;
-            r_rect(T_SPR, xa, ya, xb, yb, j * 8 + xa - sx, ya - y0);
+            if (r_il) {
+                int fa = ya + ((ya ^ r_field) & 1);
+                if (fa < yb) r_rect_out(T_SPR, xa, fa >> 1, xb, (fa >> 1) + ((yb - fa + 1) >> 1), j * 8 + xa - sx, (fa - y0) >> 1, 1);
+            } else {
+                r_rect_out(T_SPR, xa, ya, xb, yb, j * 8 + xa - sx, ya - y0, 1);
+            }
         }
         if (!ov) continue;
         bool need = pass == 0 ? behind : rb.cgb && (rb.bg_prio || (rb.win && rb.win_prio));
@@ -2407,6 +2426,8 @@ static __attribute__((noinline)) int rdp_batch(gb_t *g, int *kp) {
     rb.scx = scx; rb.wx = wx; rb.wxs = wx < 0 ? 0 : wx; rb.h = (lcdc & 4) ? 16 : 8;
     rb.prio_on = !rb.cgb || (lcdc & 1);
     rb.uns = lcdc & 0x10;
+    r_il = g->interlace; r_field = g->field & 1;
+    int st = r_il ? 2 : 1;   /* half pictures: segments of every other line */
 
     /* colours */
     if (rb.cgb) {
@@ -2461,6 +2482,11 @@ static __attribute__((noinline)) int rdp_batch(gb_t *g, int *kp) {
             }
         }
         bool win = winen && wy <= y;
+        if (r_il && (y & 1) != r_field) {   /* a line of the other half */
+            if (win) g->wly++;
+            y++;
+            continue;
+        }
         if (win != ws) {   /* layout of the tile rows in TMEM */
             ws = win;
             rb.win = win;
@@ -2475,8 +2501,8 @@ static __attribute__((noinline)) int rdp_batch(gb_t *g, int *kp) {
         int wl = g->wly, WR = wl >> 3, wt = wl & 7;
         /* the segment: lines y..y1-1, drawn with the same TLUT and tile rows */
         uint64_t um = lm[y];
-        int y1 = y + 1;
-        while (y1 <= last && y1 - y < 8) {
+        int y1 = y + st;
+        while (y1 <= last && y1 - y < 8 * st) {
             if (k < pal_log_n && pal_log[k].line <= y1) break;   /* palettes change */
             if (winen && (wy <= y1) != win) break;
             if ((((scy + y1) & 255) >> 3) != R) break;
@@ -2484,7 +2510,7 @@ static __attribute__((noinline)) int rdp_batch(gb_t *g, int *kp) {
             uint64_t nm = um | lm[y1];
             if (nm != um && __builtin_popcountll(nm) > 10) break;
             um = nm;
-            y1++;
+            y1 += st;
         }
         if (bg_hi >= 0) { r_tlut(0, bg_hi + 1, false); bg_hi = -1; }
         if (ob_hi >= 0) { r_tlut(32, ob_hi + 1, false); ob_hi = -1; }
@@ -2506,19 +2532,22 @@ static __attribute__((noinline)) int rdp_batch(gb_t *g, int *kp) {
                 rb.y0 = y; rb.bgt = t; rb.wt = wt;
                 if (r_sprites(g, y, y1, um, lm, true)) bg_hi = 31;
             } else {
-                if (pend0 >= 0 && (y != pend1 || y1 - pend0 > 8 || __builtin_popcountll(pum | um) > 10)) FLUSH_SPR();
+                if (pend0 >= 0 && (y != pend1 || y1 - pend0 > 8 * st || __builtin_popcountll(pum | um) > 10)) FLUSH_SPR();
                 if (pend0 < 0) pend0 = y;
                 pend1 = y1;
                 pum |= um;
             }
         }
-        if (win) g->wly += y1 - y;
+        if (winen) {   /* window lines (half pictures: the window may start on the skipped line) */
+            int lo = y > wy ? y : wy, hi = y1 < last + 1 ? y1 : last + 1;
+            if (hi > lo) g->wly += hi - lo;
+        }
         y = y1;
     }
     FLUSH_SPR();
 #undef FLUSH_SPR
     *kp = k;
-    return y - first;
+    return (y < last + 1 ? y : last + 1) - first;
 }
 
 void gb_rdp_begin(gb_t *g, uint64_t *cmd, int cmd_words, uint8_t *stage, uint32_t stage_phys, uint32_t stage_bytes) {

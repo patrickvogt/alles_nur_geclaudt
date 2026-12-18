@@ -10,6 +10,7 @@
  *        8 render only (the ROM's screen after 60 frames)  9 full, frames skipped
  *        10 like 2, half pictures (every other line, alternating, the rest copied)
  *        11 like 2, drawn by the RDP (only the commands are made, nothing runs them)
+ *        12 like 11, half pictures (the RDP copies the other lines)
  * mode + 200: mono sound
  * 2 - 9 - 8 = what drawing costs besides the drawing itself (PPU events)
  */
@@ -101,7 +102,7 @@ void bench_main(void) {
     bool mono = mode >= 200;   /* mode + 200: mono sound */
     if (mono) mode -= 200;
 
-    if (mode == 1 || mode == 2 || mode == 8 || mode == 9 || mode == 10 || mode == 11) {
+    if (mode == 1 || mode == 2 || mode == 8 || mode == 9 || mode == 10 || mode == 11 || mode == 12) {
         uint8_t *rom = (uint8_t *)(uintptr_t)params.rom_addr;
         uint32_t ss = gb_header_ram_size(rom);
 #ifdef BENCH_DMG_MODE   /* BENCH_CFLAGS=-DBENCH_DMG_MODE: 0x80 games as Game Boy games */
@@ -111,14 +112,15 @@ void bench_main(void) {
         gb_set_framebuffer(&g, mode == 1 ? NULL : fb, GB_W);
         if (mode != 1) gb_set_audio(&g, ANG_AUDIO_RATE, ring, 4096);
         g.mono = mono;
-        g.rdp = mode == 11;
+        g.rdp = mode == 11 || mode == 12;
         g.skip_render = mode == 1 || mode == 9;
         for (int i = 0; i < (mode == 8 ? 60 : frames); i++) {
             uint16_t *cur = (i & 1) ? vifb : fb, *prev = (i & 1) ? fb : vifb;
+            if (mode == 12) { g.interlace = true; g.field = (uint8_t)(i & 1); }
             if (mode == 10) { g.interlace = true; g.field = (uint8_t)(i & 1); gb_set_framebuffer(&g, cur, GB_W); }
-            if (mode == 11) gb_rdp_begin(&g, rdp_cmd, RDP_CMD_WORDS, rdp_stage, (uint32_t)(uintptr_t)rdp_stage & 0x1FFFFFFF, sizeof rdp_stage);
+            if (g.rdp) gb_rdp_begin(&g, rdp_cmd, RDP_CMD_WORDS, rdp_stage, (uint32_t)(uintptr_t)rdp_stage & 0x1FFFFFFF, sizeof rdp_stage);
             run_on_stack(gb_run_frame, &g, ROM_STACK);
-            if (mode == 11) { uint32_t su; params.out2 = (uint32_t)gb_rdp_end(&g, &su); }
+            if (g.rdp) { uint32_t su; params.out2 = (uint32_t)gb_rdp_end(&g, &su); }
             if (mode == 10) gb_copy_lines(cur, prev, GB_W, !(i & 1));
             gb_audio_read(&g, abuf, 1024);
         }
